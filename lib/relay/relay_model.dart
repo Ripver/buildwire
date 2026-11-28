@@ -781,3 +781,104 @@ class RelaySim {
     return {a, b}.containsAll(const {'DC+', 'DC-'});
   }
 }
+
+// ----------------------------------------------------------------------------------------------------- terminal numbers
+
+/// Lamp colours by their IEC 60757 code, with the colour of the lit lens.
+const Map<String, (String, Color)> kRelayLampColors = {
+  'RD': ('Merah', Color(0xFFEF4444)),
+  'GN': ('Hijau', Color(0xFF22C55E)),
+  'YE': ('Kuning', Color(0xFFFFD34D)),
+  'BU': ('Biru', Color(0xFF3B82F6)),
+  'WH': ('Putih', Color(0xFFF1F5F9)),
+};
+
+/// Whether a switching symbol's terminals are numbered as auxiliary contacts (sequence digit and function digit,
+/// 13-14, 21-22, 57-58), so the sequence digit can be set.
+bool relayHasContactNumbers(RelayType def) =>
+    def.poles.isNotEmpty && def.actuator != 'breaker' && def.actuator != 'tor' && def.actuator != '' && !def.id.startsWith('main');
+
+/// The default sequence digit of the first pole. Contacts of one coil or timer are numbered in the order they were
+/// placed, as on a real contactor: the first gets 1 (13-14 or 11-12), the next 2 (21-22 or 23-24), and so on; timer
+/// contacts start at 5 (on-delay, 55-58) or 6 (off-delay, 65-68). Sequences set by hand are skipped. Buttons and
+/// switches each start at 1.
+int relayDefaultSequence(RelaySheet sheet, RelaySymbol s) {
+  final def = s.def;
+  if (def.actuator != 'coil' && def.actuator != 'timer') return 1;
+  var base = 1;
+  if (def.actuator == 'timer') {
+    final owner = sheet.symbols.where((o) => kRelayTimers.contains(o.type) && o.tag == s.tag).firstOrNull;
+    base = owner?.type == 'timer_off' ? 6 : 5;
+  }
+  final siblings = sheet.symbols.where((o) => o.tag == s.tag && o.def.actuator == def.actuator && relayHasContactNumbers(o.def)).toList()
+    ..sort((a, b) => a.id.compareTo(b.id));
+  final taken = <int>{
+    for (final o in siblings)
+      if (o.params['seq'] is num) for (var i = 0; i < o.def.poles.length; i++) (o.params['seq'] as num).toInt() + i,
+  };
+  var next = base;
+  for (final o in siblings) {
+    if (o.params['seq'] is num) continue;
+    while (List.generate(o.def.poles.length, (i) => next + i).any(taken.contains)) {
+      next++;
+    }
+    if (o.id == s.id) return next;
+    next += o.def.poles.length;
+  }
+  return base;
+}
+
+/// The number printed at a terminal: IEC contact numbers on contacts (13-14, 21-22, 95-96, 57-58, 11-12-14 on a
+/// changeover), 1-2, 3-4 … on power poles, and the terminal's own name elsewhere (A1, X2, U, +).
+String relayPinLabel(RelaySheet sheet, RelaySymbol s, String pin) {
+  final def = s.def;
+  if (def.poles.isEmpty) return pin;
+  if (s.type == 'tor_nc') return pin == '1' ? '95' : '96';
+  if (s.type == 'tor_no') return pin == '1' ? '97' : '98';
+  if (!relayHasContactNumbers(def)) return pin;
+  final timer = def.actuator == 'timer';
+  final first = (s.params['seq'] as num?)?.toInt() ?? relayDefaultSequence(sheet, s);
+  final co = pin.length == 2 && def.poles[int.parse(pin[0]) - 1].kind == PoleKind.co;
+  if (co) {
+    final i = int.parse(pin[0]) - 1;
+    final role = pin[1];
+    final digit = timer ? {'1': 5, '2': 6, '4': 8}[role]! : int.parse(role);
+    return '${first + i}$digit';
+  }
+  final n = int.parse(pin);
+  final i = (n - 1) ~/ 2;
+  final top = n.isOdd;
+  final nc = def.poles[i].kind == PoleKind.nc;
+  final digit = timer ? (nc ? (top ? 5 : 6) : (top ? 7 : 8)) : (nc ? (top ? 1 : 2) : (top ? 3 : 4));
+  return '${first + i}$digit';
+}
+
+// ----------------------------------------------------------------------------------------------------------- crossings
+
+/// Where wires cross without joining, in grid units, keyed by the id of the wire whose horizontal run crosses there.
+/// Those runs are drawn with a small hop so a crossing never looks like a connection; wires only join at terminals
+/// and junction dots.
+Map<int, List<Offset>> relayWireCrossings(RelaySheet sheet) {
+  const eps = 0.001;
+  final horizontal = <(int, double, double, double)>[];
+  final vertical = <(int, double, double, double)>[];
+  for (final w in sheet.wires) {
+    final points = sheet.path(w);
+    for (var i = 0; i + 1 < points.length; i++) {
+      final a = points[i], b = points[i + 1];
+      if ((a.dy - b.dy).abs() < eps && (a.dx - b.dx).abs() > eps) {
+        horizontal.add((w.id, a.dy, math.min(a.dx, b.dx), math.max(a.dx, b.dx)));
+      } else if ((a.dx - b.dx).abs() < eps && (a.dy - b.dy).abs() > eps) {
+        vertical.add((w.id, a.dx, math.min(a.dy, b.dy), math.max(a.dy, b.dy)));
+      }
+    }
+  }
+  final crossings = <int, List<Offset>>{};
+  for (final (hw, y, x1, x2) in horizontal) {
+    for (final (vw, x, y1, y2) in vertical) {
+      if (hw == vw) continue;
+      if (x > x1 + eps && x < x2 - eps && y > y1 + eps && y < y2 - eps) crossings.putIfAbsent(hw, () => []).add(Offset(x, y));
+    }
+  }
+  return crossings;
+}

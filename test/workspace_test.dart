@@ -319,6 +319,207 @@ void main() {
     app.dispose();
   });
 
+  test('an auxiliary block clips onto the front of a contactor, rides with it, and comes off again', () {
+    final app = buildApp();
+    app.addDevice('chint_nxc32', world: const Offset(400, 300));
+    final km = app.project.devices.single;
+    final kmRect = Rect.fromLTWH(km.x, km.y, app.defOf(km).width, app.defOf(km).height);
+    app.addDevice('chint_f4_11', world: kmRect.center + const Offset(25, 20));
+    final block = app.project.devices.last;
+    expect(block.data['mounted_on'], km.id);
+    expect((block.x + app.defOf(block).width / 2 - kmRect.center.dx).abs(), lessThan(1), reason: 'centred on the front');
+    expect(app.isMountedAux(block), isTrue);
+    final covered = app.defOf(km).terminals.where((t) => app.terminalCovered(TerminalRef(km.id, t.id))).map((t) => t.id).toSet();
+    expect(covered.intersection({'1', '2', 'A1', 'A2'}), isEmpty, reason: 'the main and coil terminals stay reachable');
+    expect(app.defOf(block).terminals.every((t) => !app.terminalCovered(TerminalRef(block.id, t.id))), isTrue);
+
+    // A second block finds the front taken and stays where it was dropped.
+    app.addDevice('chint_f4_11', world: kmRect.center + const Offset(25, 20));
+    final second = app.project.devices.last;
+    expect(second.data.containsKey('mounted_on'), isFalse);
+    app.deleteSelection();
+
+    app.beginMove(km.id);
+    app.moveSelectionBy(const Offset(240, 0));
+    app.endMove();
+    expect(block.x - km.x, closeTo((app.defOf(km).width - app.defOf(block).width) / 2, 1), reason: 'it rides along');
+    expect(block.data['mounted_on'], km.id);
+
+    app.beginMove(block.id);
+    app.moveSelectionBy(const Offset(0, 300));
+    app.endMove();
+    expect(block.data.containsKey('mounted_on'), isFalse, reason: 'pulled off');
+
+    // The blocks offered for a contactor start with the one made for it, and leave out other brands.
+    final offered = app.auxBlocksFor(km).map((d) => d.id).toList();
+    expect(offered.first, 'wcc_aux_chint_ax_3x_22_chint_nxc_32');
+    expect(offered.where((id) => id.contains('schneider') || id.contains('abb')), isEmpty);
+    app.addAuxBlock(km, offered.first);
+    expect(app.project.devices.last.data['mounted_on'], km.id);
+    app.dispose();
+  });
+
+  test('a clipped-on auxiliary block switches with the contactor: NO closes and NC opens when it pulls in', () {
+    final app = buildApp()..applyTemplate(kTemplates.firstWhere((t) => t.id == 'dol'));
+    final km = byTag(app, 'KM1');
+    final kmRect = Rect.fromLTWH(km.x, km.y, app.defOf(km).width, app.defOf(km).height);
+    app.addDevice('chint_f4_11', world: kmRect.center);
+    final block = app.project.devices.last;
+    expect(block.data['mounted_on'], km.id);
+    final contacts = app.defOf(block).contacts;
+    final no = contacts.firstWhere((c) => c.a == '53'), nc = contacts.firstWhere((c) => c.a == '61');
+    expect(app.defOf(block).terminals.map((t) => t.id), containsAll(['53', '54', '61', '62']), reason: 'numbered as printed on the block');
+    app.startSimulation();
+    expect(app.stateOf(block), 'on');
+    expect(nc.closedIn.contains(app.stateOf(block)), isTrue, reason: 'NC closed at rest');
+    expect(no.closedIn.contains(app.stateOf(block)), isFalse);
+    app.clickDevice(byTag(app, 'QF1'));
+    app.clickDevice(byTag(app, 'F2'));
+    app.pressDevice(byTag(app, 'S1'), true);
+    app.pressDevice(byTag(app, 'S1'), false);
+    expect(app.stateOf(km), 'closed');
+    expect(app.stateOf(block), 'closed');
+    expect(no.closedIn.contains(app.stateOf(block)), isTrue, reason: 'NO made while KM1 is in');
+    expect(nc.closedIn.contains(app.stateOf(block)), isFalse);
+    app.clickDevice(byTag(app, 'F2'));
+    expect(app.stateOf(km), isNot('closed'));
+    expect(app.stateOf(block), 'on', reason: 'drops out with the contactor');
+    app.stopSimulation();
+    app.dispose();
+  });
+
+  test('the LC1D09 with its LADN22 fitted switches the block contacts with the coil, and the loose LADN22 is offered for TeSys D', () {
+    final app = buildApp()..applyTemplate(kTemplates.firstWhere((t) => t.id == 'dol'));
+    final combo = app.defs['schneider_lc1d09_ladn22']!;
+    expect(combo.isContactor, isTrue);
+    expect(combo.terminals.map((t) => t.id), containsAll(['1', '2', 'A1', 'A2', '53', '54', '61', '62', '71', '72', '83', '84']));
+    for (final (a, closedWhenIn) in const [('53', true), ('61', false), ('71', false), ('83', true)]) {
+      final contact = combo.contacts.firstWhere((c) => c.a == a);
+      expect(contact.closedIn.contains('closed'), closedWhenIn, reason: a);
+      expect(contact.closedIn.contains('open'), !closedWhenIn, reason: a);
+    }
+    app.addDevice('schneider_tesys_deca_lc1d09', world: const Offset(900, 300));
+    final deca = app.project.devices.last;
+    expect(app.auxBlocksFor(deca).first.id, 'schneider_ladn22');
+    app.addAuxBlock(deca, 'schneider_ladn22');
+    expect(app.project.devices.last.data['mounted_on'], deca.id);
+    app.dispose();
+  });
+
+  test('emergency stops break their NC contacts when pressed, and no switch closes both sides of a changeover at once', () {
+    final app = buildApp();
+    String digits(String t) => t.replaceAll(RegExp(r'\D'), '');
+    for (final def in app.defs.values.where((d) => d.group == 'Tombol darurat')) {
+      final pressed = (def.operate!['map'] as Map<String, dynamic>)[def.defaultState] as String;
+      for (final c in def.contacts) {
+        final nc = {digits(c.a).substring(digits(c.a).length - 1), digits(c.b).substring(digits(c.b).length - 1)}.containsAll({'1', '2'});
+        expect(c.closedIn.contains(def.defaultState), nc, reason: '${def.id} ${c.a}-${c.b} at rest');
+        expect(c.closedIn.contains(pressed), !nc, reason: '${def.id} ${c.a}-${c.b} pressed');
+      }
+    }
+    for (final def in app.defs.values.where((d) => d.operate != null)) {
+      for (final state in def.states) {
+        final closed = def.contacts.where((c) => c.closedIn.contains(state)).toList();
+        for (final c in closed) {
+          final twin = closed.where((o) => o != c && o.a == c.a && digits(o.b).length == 2 && digits(c.b).length == 2 && digits(o.b)[0] == digits(c.b)[0]);
+          expect(twin, isEmpty, reason: '${def.id} closes ${c.a}-${c.b} and its other side together in $state');
+        }
+      }
+    }
+    app.dispose();
+  });
+
+  for (final (host, blockId, combined, front) in const [
+    ('schneider_lc1d09', 'schneider_ladn22', 'schneider_lc1d09_ladn22', ['13', 'A2b']),
+    ('chint_nxc32_f4', 'chint_f4_22', 'chint_nxc32_f4_22', <String>[]),
+  ]) {
+  test('$blockId clipped onto the plain $host turns it into the combined picture, with the block terminals on its screws', () {
+    final app = buildApp();
+    app.addDevice(host, world: const Offset(400, 300));
+    final km = app.project.devices.last;
+    expect(app.assemblyArt(km), isNull);
+    expect(app.auxBlocksFor(km).first.id, blockId, reason: 'its own block is offered first');
+    app.addAuxBlock(km, blockId);
+    final block = app.project.devices.last;
+    expect(block.data['mounted_on'], km.id);
+    expect(app.assemblyArt(km), combined);
+    expect(app.isAssembledBlock(block), isTrue);
+    // Each block terminal lands where the combined picture has that screw.
+    final combo = app.defs[combined]!;
+    for (final id in const ['53', '61', '71', '83', '54', '62', '72', '84']) {
+      final t = combo.terminals.firstWhere((t) => t.id == id);
+      final expected = Offset(km.x + t.x * combo.width, km.y + t.y * combo.height);
+      expect((app.terminalWorld(TerminalRef(block.id, id)) - expected).distance, lessThan(1.5), reason: id);
+    }
+    // The contactor's own front terminals are under the block; the main and coil terminals are not.
+    for (final id in front) {
+      expect(app.terminalCovered(TerminalRef(km.id, id)), isTrue, reason: id);
+    }
+    expect(app.terminalCovered(TerminalRef(km.id, '1')), isFalse);
+    expect(app.terminalCovered(TerminalRef(km.id, 'A2')), isFalse);
+    app.beginMove(block.id);
+    app.moveSelectionBy(const Offset(0, 300));
+    app.endMove();
+    expect(app.assemblyArt(km), isNull, reason: 'pulled off, the plain picture comes back');
+    app.dispose();
+  });
+  }
+
+  test('AA cells go into a holder slot by slot; the holder gives 1.5 V per cell in series, and nothing with a slot empty', () {
+    final app = buildApp();
+    app.addDevice('battery_holder_4aa', world: const Offset(400, 300));
+    final holder = app.project.devices.last;
+    expect(app.auxBlocksFor(holder).map((d) => d.id), contains('abc_alkaline_aa'));
+    for (var i = 0; i < 4; i++) {
+      app.addAuxBlock(holder, 'abc_alkaline_aa');
+    }
+    final cells = app.batteriesIn(holder);
+    expect(cells.keys.toSet(), {0, 1, 2, 3}, reason: 'one cell per slot');
+    expect(batteryHolderVolts(app.project, app.defs, holder), 6);
+    expect(cells.values.every((c) => app.terminalCovered(TerminalRef(c.id, '+'))), isTrue, reason: 'a cell in a slot takes no wires');
+    // A fifth cell finds no free slot.
+    app.addAuxBlock(holder, 'abc_alkaline_aa');
+    expect(app.project.devices.where((d) => d.defId == 'abc_alkaline_aa').length, 4);
+    // One cell backwards: 1.5 + 1.5 + 1.5 - 1.5.
+    app.flipBattery(cells[1]!);
+    expect(batteryHolderVolts(app.project, app.defs, holder), 3);
+    app.flipBattery(cells[1]!);
+    // Pull one out: the series chain is broken.
+    app.beginMove(cells[2]!.id);
+    app.moveSelectionBy(const Offset(0, 300));
+    app.endMove();
+    expect(app.batteriesIn(holder).length, 3);
+    expect(batteryHolderVolts(app.project, app.defs, holder), 0);
+    app.dispose();
+  });
+
+  test('a 3 V LED lights from two cells in a holder, not from one loose cell, and goes out when a cell is pulled', () {
+    final app = buildApp();
+    app.addDevice('battery_holder_2aa', world: const Offset(300, 300));
+    final holder = app.project.devices.last;
+    app.addAuxBlock(holder, 'abc_alkaline_aa');
+    app.addAuxBlock(holder, 'abc_alkaline_aa');
+    app.addDevice('led_merah_3vdc', world: const Offset(600, 300));
+    final led = app.project.devices.last;
+    app.aiConnect(TerminalRef(holder.id, '+'), TerminalRef(led.id, 'X1'));
+    app.aiConnect(TerminalRef(holder.id, '-'), TerminalRef(led.id, 'X2'));
+    app.startSimulation();
+    expect(app.stateOf(led), 'on');
+    app.stopSimulation();
+
+    // The same LED on a single loose cell: 1.5 V is too little.
+    app.addDevice('abc_alkaline_aa', world: const Offset(300, 600));
+    final loose = app.project.devices.last;
+    expect(loose.data.containsKey('mounted_on'), isFalse);
+    app.project.wires.clear();
+    app.aiConnect(TerminalRef(loose.id, '+'), TerminalRef(led.id, 'X1'));
+    app.aiConnect(TerminalRef(loose.id, '-'), TerminalRef(led.id, 'X2'));
+    app.startSimulation();
+    expect(app.stateOf(led), 'off');
+    app.stopSimulation();
+    app.dispose();
+  });
+
   test('a DOL starter still runs with its overload relay plugged straight onto the contactor', () {
     final app = buildApp()..applyTemplate(kTemplates.firstWhere((t) => t.id == 'dol'));
     final km = byTag(app, 'KM1'), tor = byTag(app, 'F1');

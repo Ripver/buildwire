@@ -2,8 +2,12 @@ import 'dart:convert';
 
 import 'package:buildwire/relay/relay_editor.dart';
 import 'package:buildwire/relay/relay_model.dart';
+import 'package:buildwire/relay/relay_pdf.dart';
+import 'package:buildwire/ui/theme.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 
 import 'workspace_test.dart' as w;
 
@@ -368,6 +372,76 @@ void main() {
     expect(sim.solve(3.1).loadsOn, contains(t['H3'].id));
   });
 
+  test('terminals carry IEC numbers: 13-14 and 21-22 on auxiliaries, 95-96 on the overload, 55-58 on timers', () {
+    final t = Sheet()
+      ..add('aux_no', 'KM1A')
+      ..add('aux_nc', 'KM1B')
+      ..add('aux_nonc', 'KM1C')
+      ..add('aux_co', 'KM1D')
+      ..add('push_nc', 'S0')
+      ..add('tor_nc', 'F1C')
+      ..add('timer_off', 'KT1')
+      ..add('timer_no', 'KT1A')
+      ..add('timer_on', 'KT2')
+      ..add('timer_co', 'KT2A')
+      ..add('main3', 'KM1M')
+      ..add('coil', 'KM1');
+    t['KT1A'].tag = 'KT1';
+    t['KT2A'].tag = 'KT2';
+    String n(String tag, String pin) => relayPinLabel(t.sheet, t[tag], pin);
+    expect([n('KM1A', '1'), n('KM1A', '2')], ['13', '14']);
+    expect([n('KM1B', '1'), n('KM1B', '2')], ['11', '12']);
+    expect([n('KM1C', '1'), n('KM1C', '2'), n('KM1C', '3'), n('KM1C', '4')], ['13', '14', '21', '22']);
+    expect([n('KM1D', '11'), n('KM1D', '12'), n('KM1D', '14')], ['11', '12', '14']);
+    expect([n('S0', '1'), n('S0', '2')], ['11', '12']);
+    expect([n('F1C', '1'), n('F1C', '2')], ['95', '96']);
+    expect([n('KT1A', '1'), n('KT1A', '2')], ['67', '68'], reason: 'off-delay');
+    expect([n('KT2A', '11'), n('KT2A', '12'), n('KT2A', '14')], ['55', '56', '58'], reason: 'on-delay changeover');
+    expect([n('KM1M', '5'), n('KM1M', '6')], ['5', '6']);
+    expect(n('KM1', 'A1'), 'A1');
+    t['KM1A'].params['seq'] = 4;
+    expect([n('KM1A', '1'), n('KM1A', '2')], ['43', '44']);
+    // Contacts of one contactor are numbered in turn, skipping a sequence set by hand.
+    final k = Sheet()
+      ..add('coil', 'KM1')
+      ..add('aux_no', 'A')
+      ..add('aux_nc', 'B')
+      ..add('aux_no', 'C')
+      ..add('aux_nonc', 'D');
+    for (final c in const ['A', 'B', 'C', 'D']) {
+      k[c].tag = 'KM1';
+    }
+    String m(String c, String pin) => relayPinLabel(k.sheet, k[c], pin);
+    expect([m('A', '1'), m('B', '1'), m('C', '1'), m('D', '1'), m('D', '3')], ['13', '21', '33', '43', '51']);
+    k['B'].params['seq'] = 3;
+    expect([m('A', '1'), m('B', '1'), m('C', '1'), m('D', '1'), m('D', '3')], ['13', '31', '23', '43', '51']);
+  });
+
+  test('wires that cross without a junction are found, so they can hop; joined or touching wires are not', () {
+    final t = Sheet()
+      ..add('node', 'A', x: 0, y: 5)
+      ..add('node', 'B', x: 10, y: 5)
+      ..add('node', 'C', x: 5, y: 0)
+      ..add('node', 'D', x: 5, y: 10)
+      ..add('node', 'E', x: 10, y: 0)
+      ..add('node', 'F', x: 10, y: 10);
+    t
+      ..wire('A.1', 'B.1') // horizontal through the middle
+      ..wire('C.1', 'D.1') // vertical through the middle: crosses it
+      ..wire('E.1', 'F.1'); // vertical through B, where the horizontal one ends: touches, does not cross
+    final crossings = relayWireCrossings(t.sheet);
+    expect(crossings.length, 1);
+    expect(crossings[t.sheet.wires.first.id], [const Offset(5, 5)]);
+  });
+
+  test('a PDF export holds the picture on one A4 page', () {
+    final pdf = latin1.decode(pdfWithPicture(img.encodePng(img.Image(width: 3, height: 2, numChannels: 4))));
+    expect(pdf, startsWith('%PDF-1.4'));
+    expect(pdf, contains('/Width 3 /Height 2'));
+    expect(pdf, contains('/MediaBox [0 0 842.00 595.00]'), reason: 'wider than tall: landscape');
+    expect(pdf.trimRight(), endsWith('%%EOF'));
+  });
+
   testWidgets('BuildRelay opens empty from the home page; a circuit drawn there runs when its button is held', (tester) async {
     await w.pumpApp(tester, home: true);
     await tester.pump(const Duration(milliseconds: 300));
@@ -413,5 +487,74 @@ void main() {
     expect(find.text('KM1  off'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('relay-simulate')));
     await tester.pump();
+  });
+
+  testWidgets('BuildRelay editing: box select, copy with new tags, drag a junction and a wire run, export', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final t = Sheet();
+    t.add('coil', 'KM1', x: 4, y: 4);
+    t.add('aux_no', 'KM1A', x: 8, y: 4).tag = 'KM1';
+    t.add('lamp', 'H1', x: 4, y: 14, params: {'color': 'RD'});
+    t.add('node', 'J', x: 5, y: 11);
+    t
+      ..wire('KM1.A2', 'J.1')
+      ..wire('J.1', 'H1.X1')
+      ..wire('KM1A.2', 'H1.X2');
+    t.sheet.wires.last.bends.addAll(const [Offset(9, 20), Offset(5, 20)]);
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(false), home: RelayEditor(initial: t.sheet)));
+    await tester.pump();
+    final origin = tester.getTopLeft(find.byKey(const ValueKey('relay-canvas')));
+    Offset at(double gx, double gy) => origin + Offset(60 + gx * 20, 40 + gy * 20);
+    final state = tester.state(find.byType(RelayEditor)) as dynamic;
+
+    // Box around the coil and its contact selects both.
+    await tester.dragFrom(at(3, 3), at(11, 9) - at(3, 3));
+    await tester.pump();
+    expect((state.selection as Set<int>), {t['KM1'].id, t['KM1A'].id});
+    expect(find.text('2 simbol dipilih'), findsOneWidget);
+    // Copy and paste: the coil gets KM2 and the pasted contact follows it.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    final pasted = t.sheet.symbols.where((s) => (state.selection as Set<int>).contains(s.id)).toList();
+    expect(pasted.map((s) => s.tag).toSet(), {'KM2'});
+    expect(pasted.map((s) => s.x).toSet(), {7, 11});
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pump();
+    expect(t.sheet.symbols.where((s) => s.tag == 'KM2'), isEmpty);
+
+    // Dragging the junction moves it; the wires follow.
+    final drag = await tester.startGesture(at(5, 11));
+    for (var i = 1; i <= 4; i++) {
+      await drag.moveBy(const Offset(20, 0));
+      await tester.pump();
+    }
+    await drag.up();
+    await tester.pump();
+    expect(t['J'].x, 9);
+
+    // Dragging the bottom run of the routed wire moves it down two units.
+    final run = await tester.startGesture(at(7, 20));
+    for (var i = 1; i <= 4; i++) {
+      await run.moveBy(const Offset(0, 10));
+      await tester.pump();
+    }
+    await run.up();
+    await tester.pump();
+    final routed = t.sheet.wires.last;
+    expect(t.sheet.path(routed).where((p) => p.dy == 22).length, 2);
+    expect(t.sheet.path(routed).first, t['KM1A'].pin('2'), reason: 'the ends stay on their terminals');
+    expect(t.sheet.path(routed).last, t['H1'].pin('X2'));
+    await tester.tap(find.byKey(const ValueKey('relay-straighten')));
+    await tester.pump();
+    expect(routed.bends, isEmpty);
+
+    // Export draws a picture of the sheet.
+    final png = await tester.runAsync(() => state.exportPng() as Future<dynamic>);
+    expect((png as List<int>).sublist(1, 4), 'PNG'.codeUnits);
   });
 }

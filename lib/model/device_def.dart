@@ -148,6 +148,25 @@ class DeviceDef {
   bool get isOverloadRelay => group == 'Overload relay (TOR)';
   bool get isContactor => group == 'Kontaktor';
 
+  /// For an auxiliary contact block: the group of part it mounts on ('Kontaktor', 'MPCB', 'MCB') and whether it
+  /// clips on the side rather than the front.
+  Map<String, dynamic>? get auxMount => behavior['aux_mount'] as Map<String, dynamic>?;
+  bool get isAuxBlock => auxMount != null;
+
+  /// For a contactor drawn together with one particular auxiliary block: that block's id, the part whose picture
+  /// shows the two fitted together, and where the block sits (top-left, as fractions of this part).
+  Map<String, dynamic>? get auxAssembly => behavior['aux_assembly'] as Map<String, dynamic>?;
+
+  /// For a battery holder: its slots, in series order, each with its place (fractions) and the end its + contact is
+  /// at ('left' or 'right').
+  List<Map<String, dynamic>>? get batterySlots => (behavior['battery_slots'] as List?)?.cast<Map<String, dynamic>>();
+
+  /// The holder drawn with every slot filled; a filled slot is shown from it.
+  String? get batteryFullArt => behavior['battery_full_art'] as String?;
+
+  /// A battery cell, which goes into a holder slot.
+  bool get isBattery => behavior['cell'] == true;
+
   /// The same part drawn [factor] times its catalogue size. Terminals are placed as fractions, so they follow.
   DeviceDef scaled(double factor) => DeviceDef(
         id: id,
@@ -260,7 +279,8 @@ class DeviceDef {
     if (isSymbol) return 'assets/symbols/$id.svg';
     // A PLC's state also carries its bits, as in "run:Q1,M2".
     final base = state.split(':').first;
-    final key = states.contains(base) ? base : defaultState;
+    // Some parts look the same in every state (an auxiliary block follows its contactor out of sight).
+    final key = behavior['static_image'] == true ? defaultState : (states.contains(base) ? base : defaultState);
     // Check art type for file extension
     if (isRaster) return 'assets/devices/${id}__$key.webp';
     return 'assets/devices/${id}__$key.svg';

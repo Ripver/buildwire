@@ -642,7 +642,9 @@ class AppState extends ChangeNotifier {
     project.devices.add(device);
     _mountOnRail(device);
     _seatOverload(device);
+    _mountAux(device);
     _linkSeatedOverloads();
+    _linkMountedAux();
     selectedDevices
       ..clear()
       ..add(device.id);
@@ -688,6 +690,12 @@ class AppState extends ChangeNotifier {
         if (_isSeatedOn(tor, contactor)) _carried[tor.id] = contactor.id;
       }
     }
+    // Auxiliary blocks clipped on a moved contactor, MPCB or MCB go with it.
+    for (final block in project.devices) {
+      final host = (block.data['mounted_on'] as num?)?.toInt();
+      if (host == null || !selectedDevices.contains(host) || selectedDevices.contains(block.id) || _carried.containsKey(block.id)) continue;
+      _carried[block.id] = host;
+    }
     // Things on a carried rail ride along with the box too.
     var grew = true;
     while (grew) {
@@ -719,6 +727,7 @@ class AppState extends ChangeNotifier {
       device.y = _snap(origin.dy + delta.dy);
       if (!movingRail) _mountOnRail(device, ignore: selectedDevices);
       _seatOverload(device);
+      _mountAux(device);
     }
     for (final device in project.devices) {
       final carrierId = _carried[device.id];
@@ -800,11 +809,209 @@ class AppState extends ChangeNotifier {
   bool terminalCovered(TerminalRef ref) {
     final device = _device(ref.deviceId);
     if (device == null) return false;
-    return device.data['seated_on'] != null && const {'1', '3', '5'}.contains(ref.terminal);
+    if (device.data['seated_on'] != null && const {'1', '3', '5'}.contains(ref.terminal)) return true;
+    // A cell in a holder touches the holder's contacts, not wires.
+    if (defOf(device).isAuxBlock) return defOf(device).isBattery && device.data['mounted_on'] != null;
+    // A terminal of a contactor (or MPCB, MCB) under an auxiliary block clipped on its front is out of reach.
+    final blocks = project.devices.where((b) => (b.data['mounted_on'] as num?)?.toInt() == device.id);
+    if (blocks.isEmpty) return false;
+    final at = terminalWorld(ref);
+    return blocks.any((b) => _deviceRect(b).deflate(2).contains(at));
   }
 
   /// Whether this part is an overload relay plugged under a contactor (it is drawn over the contactor).
   bool isSeated(PlacedDevice device) => device.data['seated_on'] != null;
+
+  // ----- Auxiliary contact blocks clipped onto contactors
+
+  /// Places an auxiliary block can clip onto [host]: on the front, centred (narrow blocks also side by side), or on
+  /// either side for side-mounting blocks.
+  List<Offset> _auxSeats(PlacedDevice block, PlacedDevice host) {
+    final bDef = defOf(block), hDef = defOf(host);
+    final mount = bDef.auxMount;
+    if (mount == null || hDef.group != mount['host'] || block.id == host.id) return const [];
+    final w = bDef.width, h = bDef.height;
+    // A battery holder: one place per slot, the cell centred in it.
+    final slots = hDef.batterySlots;
+    if (slots != null) {
+      return [
+        for (final slot in slots)
+          Offset(
+            host.x + ((slot['x'] as num) + (slot['w'] as num) / 2) * hDef.width - w / 2,
+            host.y + ((slot['y'] as num) + (slot['h'] as num) / 2) * hDef.height - h / 2,
+          ),
+      ];
+    }
+    // A contactor drawn with this very block fitted has one place for it: where the block is in that picture.
+    final assembly = hDef.auxAssembly;
+    if (assembly != null && assembly['block'] == bDef.id) {
+      final seat = (assembly['seat'] as List).cast<num>();
+      return [Offset(host.x + seat[0] * hDef.width, host.y + seat[1] * hDef.height)];
+    }
+    if (mount['side'] == true) {
+      final y = host.y + (hDef.height - h) / 2;
+      return [Offset(host.x + hDef.width, y), Offset(host.x - w, y)];
+    }
+    // Centred between the top (1/3/5) and bottom (2/4/6) terminal rows, clear of their screws.
+    double? row(Set<String> ids) {
+      final ys = [for (final t in hDef.terminals) if (ids.contains(t.id)) t.y];
+      return ys.isEmpty ? null : ys.reduce((a, b) => a + b) / ys.length;
+    }
+
+    final top = row(const {'1', '3', '5'}), bottom = row(const {'2', '4', '6'});
+    final middle = top != null && bottom != null ? (top + bottom) / 2 : 0.45;
+    final y = host.y + hDef.height * middle - h / 2;
+    final centre = host.x + (hDef.width - w) / 2;
+    return [
+      Offset(centre, y),
+      for (final k in const [1, -1, 2, -2])
+        if (centre + k * (w + 1) >= host.x - 0.5 && centre + k * (w + 1) + w <= host.x + hDef.width + 0.5) Offset(centre + k * (w + 1), y),
+    ];
+  }
+
+  /// Whether place [index] on [host] is taken: a holder slot by the cell recorded in it, any other place by a block
+  /// overlapping it.
+  bool _seatTaken(PlacedDevice block, PlacedDevice host, int index, Offset seat) {
+    if (defOf(host).batterySlots == null) return _auxSeatTaken(block, seat);
+    return project.devices.any((other) =>
+        other.id != block.id && (other.data['mounted_on'] as num?)?.toInt() == host.id && (other.data['slot'] as num?)?.toInt() == index);
+  }
+
+  /// Whether another block already sits where [block] would go.
+  bool _auxSeatTaken(PlacedDevice block, Offset seat) {
+    final rect = Rect.fromLTWH(seat.dx, seat.dy, defOf(block).width, defOf(block).height).deflate(0.5);
+    return project.devices.any((other) => other.id != block.id && defOf(other).isAuxBlock && other.data['mounted_on'] != null && _deviceRect(other).overlaps(rect));
+  }
+
+  /// Snaps an auxiliary block onto the nearest free place on a contactor (or MPCB, MCB) it is dropped near.
+  void _mountAux(PlacedDevice block) {
+    if (!defOf(block).isAuxBlock) return;
+    Offset? best;
+    var bestDistance = _seatReach;
+    for (final host in project.devices) {
+      final seats = _auxSeats(block, host);
+      for (var i = 0; i < seats.length; i++) {
+        final seat = seats[i];
+        if (_seatTaken(block, host, i, seat)) continue;
+        final distance = (Offset(block.x, block.y) - seat).distance;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = seat;
+        }
+      }
+    }
+    if (best == null) return;
+    block.x = best.dx;
+    block.y = best.dy;
+  }
+
+  /// Records which part each auxiliary block is clipped onto; its contacts then follow that part's main contacts.
+  void _linkMountedAux() {
+    for (final block in project.devices) {
+      if (!defOf(block).isAuxBlock) continue;
+      PlacedDevice? host;
+      var index = -1;
+      for (final h in project.devices) {
+        index = _auxSeats(block, h).indexWhere((seat) => (Offset(block.x, block.y) - seat).distance < 1);
+        if (index >= 0) {
+          host = h;
+          break;
+        }
+      }
+      if (host == null) {
+        block.data
+          ..remove('mounted_on')
+          ..remove('slot')
+          ..remove('flipped');
+      } else {
+        block.data['mounted_on'] = host.id;
+        if (defOf(host).batterySlots != null) {
+          block.data['slot'] = index;
+        } else {
+          block.data.remove('slot');
+        }
+      }
+    }
+  }
+
+  /// The cells in a battery holder, by slot.
+  Map<int, PlacedDevice> batteriesIn(PlacedDevice holder) => {
+        for (final cell in project.devices)
+          if ((cell.data['mounted_on'] as num?)?.toInt() == holder.id && cell.data['slot'] != null) (cell.data['slot'] as num).toInt(): cell,
+      };
+
+  /// Turns a cell round in its slot: put in backwards, it works against the others.
+  void flipBattery(PlacedDevice cell) {
+    if (cell.data['mounted_on'] == null) return;
+    _snapshot();
+    if (cell.data['flipped'] == true) {
+      cell.data.remove('flipped');
+    } else {
+      cell.data['flipped'] = true;
+    }
+    _commit(cell.data['flipped'] == true ? '${cell.tag} dipasang terbalik.' : '${cell.tag} dipasang dengan benar.');
+  }
+
+  /// Auxiliary blocks that clip onto [host]: those made for this very model first, then its own brand, then generic
+  /// ones. Blocks of another brand are left out; they fit but look out of place.
+  List<DeviceDef> auxBlocksFor(PlacedDevice host) {
+    final hDef = defOf(host);
+    String flat(String id) => id.replaceAll('_', '');
+    String brand(String id) {
+      final first = id.replaceFirst('wcc_aux_', '').split('_').first;
+      return first == 'lc1d' ? 'schneider' : first;
+    }
+
+    int? rank(DeviceDef d) {
+      if (hDef.batterySlots != null) return 0;
+      if (hDef.auxAssembly?['block'] == d.id) return -1;
+      if (flat(d.id).endsWith(flat(hDef.id.replaceAll('_24vdc', '')))) return 0;
+      if (brand(d.id) == brand(hDef.id)) return d.id.startsWith('wcc_aux_') ? null : 1;
+      if (d.id.startsWith('bloque_')) return 2;
+      return null;
+    }
+
+    final fitting = [
+      for (final d in defs.values)
+        if (d.auxMount?['host'] == hDef.group && rank(d) != null) d,
+    ]..sort((a, b) => rank(a)! != rank(b)! ? rank(a)!.compareTo(rank(b)!) : a.name.compareTo(b.name));
+    return fitting;
+  }
+
+  /// Clips a new auxiliary block of [defId] onto the first free place on [host].
+  void addAuxBlock(PlacedDevice host, String defId) {
+    final probe = PlacedDevice(id: -1, defId: defId, tag: '', x: 0, y: 0);
+    final seats = _auxSeats(probe, host);
+    final free = [for (var i = 0; i < seats.length; i++) if (!_seatTaken(probe, host, i, seats[i])) seats[i]];
+    final seat = free.firstOrNull;
+    if (seat == null) {
+      status = 'Tidak ada tempat kosong di ${host.tag} untuk blok itu.';
+      notifyListeners();
+      return;
+    }
+    final def = defOf(probe);
+    addDevice(defId, world: seat + Offset(def.width / 2, def.height / 2));
+  }
+
+  /// The part whose picture shows [host] with its matching auxiliary block fitted, while that block is clipped on.
+  String? assemblyArt(PlacedDevice host) {
+    final assembly = defOf(host).auxAssembly;
+    if (assembly == null) return null;
+    final fitted = project.devices.any((b) => (b.data['mounted_on'] as num?)?.toInt() == host.id && b.defId == assembly['block']);
+    return fitted ? assembly['art'] as String : null;
+  }
+
+  /// Whether this block is drawn as part of its contactor's combined picture (so it is not drawn itself).
+  bool isAssembledBlock(PlacedDevice block) {
+    final hostId = (block.data['mounted_on'] as num?)?.toInt();
+    final host = hostId == null ? null : _device(hostId);
+    if (host == null) return false;
+    // A cell in a holder is drawn by the holder, from its picture with the slots filled.
+    return defOf(host).auxAssembly?['block'] == block.defId || defOf(host).batterySlots != null;
+  }
+
+  /// Whether this part is an auxiliary block clipped onto a contactor, MPCB or MCB (it is drawn over it).
+  bool isMountedAux(PlacedDevice device) => device.data['mounted_on'] != null;
 
   /// How far (px) from a rail's centre line a device still clips onto it.
   static const double _railReach = 48;
@@ -865,6 +1072,7 @@ class AppState extends ChangeNotifier {
     final before = _dragBefore;
     _dragBefore = null;
     _linkSeatedOverloads();
+    _linkMountedAux();
     if (before == null || before == jsonEncode(project.toJson())) return;
     _undo.add(before);
     if (_undo.length > 100) _undo.removeAt(0);

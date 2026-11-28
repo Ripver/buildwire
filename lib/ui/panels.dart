@@ -831,6 +831,41 @@ class _DevicePropertiesState extends State<_DeviceProperties> {
           onChanged: (v) => app.setDeviceScale(widget.device, v),
           onChangeEnd: (_) => app.endControlEdit(),
         ),
+        if (!app.running && app.auxBlocksFor(widget.device).isNotEmpty) ...[
+          const SizedBox(height: 16),
+          SectionLabel(def.batterySlots != null ? 'Pasang baterai' : 'Pasang blok kontak bantu'),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final block in app.auxBlocksFor(widget.device).take(6))
+                ActionChip(
+                  key: ValueKey('aux-${block.id}'),
+                  avatar: const Icon(Icons.add, size: 16),
+                  label: Text(block.name.replaceFirst(RegExp(r' \(.*\)$'), '').replaceFirst(' - Contactor', '').replaceFirst(' - MPCB', ''), style: uiText(12, tokens.text)),
+                  onPressed: () => app.addAuxBlock(widget.device, block.id),
+                ),
+            ],
+          ),
+        ],
+        if (def.batterySlots != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            '${app.batteriesIn(widget.device).length} dari ${def.batterySlots!.length} slot terisi, '
+            '${batteryHolderVolts(app.project, app.defs, widget.device).toStringAsFixed(1)} V',
+            key: const ValueKey('holder-volts'),
+            style: uiText(12.5, tokens.textMuted),
+          ),
+        ],
+        if (def.isBattery && widget.device.data['mounted_on'] != null) ...[
+          const SizedBox(height: 16),
+          OutlinedButton.icon(
+            key: const ValueKey('battery-flip'),
+            onPressed: () => app.flipBattery(widget.device),
+            icon: const Icon(Icons.swap_horiz, size: 16),
+            label: Text(widget.device.data['flipped'] == true ? 'Pasang dengan benar' : 'Balik baterai'),
+          ),
+        ],
         if (def.isTimer) ...[
           const SizedBox(height: 16),
           const SectionLabel('Waktu tunda (detik)'),

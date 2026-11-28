@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' show PointMode;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import '../file_io.dart';
 import '../ui/canvas_view.dart' show kLiveColors;
 import '../ui/theme.dart';
 import 'relay_model.dart';
+import 'relay_pdf.dart';
 
 const String kRelayEditorName = 'BuildRelay';
 
@@ -43,18 +45,41 @@ class _RelayEditorState extends State<RelayEditor> {
   Offset pan = const Offset(60, 40);
   double zoom = 1;
 
-  // Editing.
-  int? selectedSymbol;
+  // Editing. One selected symbol opens its settings; several can be moved, copied and deleted together.
+  final Set<int> selection = {};
+  int? get selectedSymbol => selection.length == 1 ? selection.first : null;
+  set selectedSymbol(int? id) {
+    selection.clear();
+    if (id != null) selection.add(id);
+  }
+
   int? selectedWire;
   String? placing;
   Offset? pointer;
   RelayEnd? pending;
   final List<Offset> corners = [];
-  int? _dragging;
+
+  /// Terminal numbers printed beside the terminals.
+  bool showNumbers = true;
+  Offset _downAt = Offset.zero;
+  bool _movingSymbols = false;
   Offset _dragStart = Offset.zero;
-  (int, int) _dragOrigin = (0, 0);
+  Map<int, (int, int)> _dragOrigins = {};
+  Map<int, List<Offset>> _bendOrigins = {};
   String? _dragBefore;
+  RelayEnd? _nodeDown;
+  int? _segWire;
+  int _segIndex = 0;
+  List<Offset> _segPoints = [];
+  Offset _segStart = Offset.zero;
+  bool _segActive = false;
+  Offset? _boxStart;
+  Offset? _boxEnd;
   bool _panning = false;
+  bool _rightDown = false;
+  double _rightTravel = 0;
+  String? _clipboard;
+  int _pasteCount = 0;
 
   // Simulation.
   RelaySim? sim;
@@ -104,7 +129,10 @@ class _RelayEditorState extends State<RelayEditor> {
   RelaySymbol? symbolAt(Offset screen) {
     final g = gridOf(screen);
     for (final s in sheet.symbols.reversed) {
-      if (s.type == 'node') continue;
+      if (s.type == 'node') {
+        if ((screenOf(s.pin('1')) - screen).distance <= 7) return s;
+        continue;
+      }
       if (s.rect.inflate(0.2).contains(g)) return s;
     }
     return null;
@@ -139,7 +167,7 @@ class _RelayEditorState extends State<RelayEditor> {
 
   void _restore(String text) {
     sheet = RelaySheet.fromJson(jsonDecode(text) as Map<String, dynamic>);
-    selectedSymbol = null;
+    selection.clear();
     selectedWire = null;
     pending = null;
     corners.clear();
@@ -176,6 +204,7 @@ class _RelayEditorState extends State<RelayEditor> {
     }
     if (kRelayTimers.contains(type)) params['seconds'] = type == 'timer_cyc' ? 1.0 : 3.0;
     if (type == 'text') params['text'] = 'Teks';
+    if (type == 'lamp' || type == 'lamp_flash') params['color'] = 'GN';
     final symbol = RelaySymbol(id: sheet.nextId(), type: type, tag: tag, x: at.dx.round(), y: at.dy.round(), params: params);
     sheet.symbols.add(symbol);
     selectedSymbol = symbol.id;
@@ -244,12 +273,12 @@ class _RelayEditorState extends State<RelayEditor> {
 
   void deleteSelection() {
     if (simulating) return;
-    if (selectedSymbol != null) {
+    if (selection.isNotEmpty) {
       _snapshot();
-      final id = selectedSymbol!;
-      sheet.wires.removeWhere((w) => w.touches(id));
-      sheet.symbols.removeWhere((s) => s.id == id);
-      selectedSymbol = null;
+      final ids = Set.of(selection);
+      sheet.wires.removeWhere((w) => ids.contains(w.a.symbol) || ids.contains(w.b.symbol));
+      sheet.symbols.removeWhere((s) => ids.contains(s.id));
+      selection.clear();
     } else if (selectedWire != null) {
       _snapshot();
       sheet.wires.removeWhere((w) => w.id == selectedWire);
@@ -258,23 +287,79 @@ class _RelayEditorState extends State<RelayEditor> {
     setState(() {});
   }
 
-  /// A copy of the selected symbol two units down and right: a coil gets the next tag, a contact keeps its coil's.
-  void duplicateSelection() {
-    final s = selectedSymbol == null ? null : sheet.symbol(selectedSymbol!);
-    if (s == null || simulating || s.type == 'node') return;
+  /// The selected symbols and the wires between them, as JSON, for copying.
+  Map<String, dynamic>? _copyOf(Set<int> ids) {
+    if (ids.isEmpty) return null;
+    return {
+      'symbols': [for (final s in sheet.symbols.where((s) => ids.contains(s.id))) s.toJson()],
+      'wires': [for (final w in sheet.wires.where((w) => ids.contains(w.a.symbol) && ids.contains(w.b.symbol))) w.toJson()],
+    };
+  }
+
+  /// Puts a copy on the sheet, [offset] grid units away, and selects it. Coils, timers and overload relays get the
+  /// next free tags, and copied contacts follow their copied coil; contacts of a coil left behind keep its tag.
+  void _paste(Map<String, dynamic> data, Offset offset) {
+    final symbols = [for (final s in (data['symbols'] as List).cast<Map<String, dynamic>>()) RelaySymbol.fromJson(s)];
+    if (symbols.isEmpty) return;
     _snapshot();
-    final copy = RelaySymbol(
-      id: sheet.nextId(),
-      type: s.type,
-      tag: s.def.isContact || s.def.prefix.isEmpty ? s.tag : sheet.nextTag(s.def.prefix),
-      x: s.x + 2,
-      y: s.y + 2,
-      rotation: s.rotation,
-      params: Map.of(s.params),
-    );
-    setState(() {
+    final ids = <int, int>{};
+    final tags = <String, String>{};
+    final added = <RelaySymbol>[];
+    for (final s in symbols.where((s) => !s.def.isContact)) {
+      final tag = s.def.prefix.isEmpty ? s.tag : sheet.nextTag(s.def.prefix);
+      if (s.def.prefix.isNotEmpty) tags[s.tag] = tag;
+      final copy = RelaySymbol(id: sheet.nextId(), type: s.type, tag: tag, x: s.x + offset.dx.round(), y: s.y + offset.dy.round(), rotation: s.rotation, params: Map.of(s.params));
+      ids[s.id] = copy.id;
       sheet.symbols.add(copy);
-      selectedSymbol = copy.id;
+      added.add(copy);
+    }
+    for (final s in symbols.where((s) => s.def.isContact)) {
+      final copy = RelaySymbol(
+          id: sheet.nextId(), type: s.type, tag: tags[s.tag] ?? s.tag, x: s.x + offset.dx.round(), y: s.y + offset.dy.round(), rotation: s.rotation, params: Map.of(s.params));
+      ids[s.id] = copy.id;
+      sheet.symbols.add(copy);
+      added.add(copy);
+    }
+    for (final w in (data['wires'] as List).cast<Map<String, dynamic>>().map(RelayWire.fromJson)) {
+      final a = ids[w.a.symbol], b = ids[w.b.symbol];
+      if (a == null || b == null) continue;
+      sheet.wires.add(RelayWire(id: sheet.nextId(), a: RelayEnd(a, w.a.pin), b: RelayEnd(b, w.b.pin), bends: [for (final p in w.bends) p + offset]));
+    }
+    setState(() {
+      selection
+        ..clear()
+        ..addAll(added.map((s) => s.id));
+      selectedWire = null;
+    });
+  }
+
+  void copySelection() {
+    final data = _copyOf(selection);
+    if (data == null) return;
+    _clipboard = jsonEncode(data);
+    _pasteCount = 0;
+  }
+
+  void pasteClipboard() {
+    if (_clipboard == null || simulating) return;
+    _pasteCount++;
+    _paste(jsonDecode(_clipboard!) as Map<String, dynamic>, Offset(3.0 * _pasteCount, 3.0 * _pasteCount));
+  }
+
+  /// A copy of the selection two units down and right.
+  void duplicateSelection() {
+    if (simulating) return;
+    final data = _copyOf(selection.where((id) => sheet.symbol(id)?.type != 'node' || selection.length > 1).toSet());
+    if (data != null) _paste(data, const Offset(2, 2));
+  }
+
+  void selectAll() {
+    if (simulating) return;
+    setState(() {
+      selection
+        ..clear()
+        ..addAll(sheet.symbols.map((s) => s.id));
+      selectedWire = null;
     });
   }
 
@@ -285,6 +370,14 @@ class _RelayEditorState extends State<RelayEditor> {
     setState(() => s.rotation = (s.rotation + 1) % 4);
   }
 
+  /// Removes a wire's bends, so it runs straight (or with one corner) between its ends.
+  void straightenWire() {
+    final w = sheet.wires.where((w) => w.id == selectedWire).firstOrNull;
+    if (w == null || w.bends.isEmpty) return;
+    _snapshot();
+    setState(w.bends.clear);
+  }
+
   void _cancel() {
     setState(() {
       if (pending != null) {
@@ -293,7 +386,7 @@ class _RelayEditorState extends State<RelayEditor> {
       } else if (placing != null) {
         placing = null;
       } else {
-        selectedSymbol = null;
+        selection.clear();
         selectedWire = null;
       }
     });
@@ -301,11 +394,34 @@ class _RelayEditorState extends State<RelayEditor> {
 
   // ------------------------------------------------------------------------------------------------ pointer
 
+  /// The selection box on screen while it is dragged.
+  Rect? get selectionBox => _boxStart == null || _boxEnd == null ? null : Rect.fromPoints(_boxStart!, _boxEnd!);
+
+  RelaySymbol? _nodeAt(Offset screen) {
+    for (final s in sheet.symbols.reversed) {
+      if (s.type == 'node' && (screenOf(s.pin('1')) - screen).distance <= 7) return s;
+    }
+    return null;
+  }
+
+  void _startMove(Offset p) {
+    _movingSymbols = true;
+    _dragStart = gridOf(p);
+    _dragOrigins = {for (final id in selection) id: (sheet.symbol(id)!.x, sheet.symbol(id)!.y)};
+    _bendOrigins = {
+      for (final w in sheet.wires)
+        if (selection.contains(w.a.symbol) && selection.contains(w.b.symbol) && w.bends.isNotEmpty) w.id: List.of(w.bends),
+    };
+    _dragBefore = jsonEncode(sheet.toJson());
+  }
+
   void _down(PointerDownEvent e) {
     _focus.requestFocus();
     final p = e.localPosition;
+    _downAt = p;
     if (e.buttons & kSecondaryMouseButton != 0) {
-      _cancel();
+      _rightDown = true;
+      _rightTravel = 0;
       return;
     }
     if (e.buttons & kMiddleMouseButton != 0) {
@@ -322,17 +438,33 @@ class _RelayEditorState extends State<RelayEditor> {
       placing = null;
       return;
     }
+    final additive = HardwareKeyboard.instance.isShiftPressed || HardwareKeyboard.instance.isControlPressed;
     final pin = pinAt(p);
+    if (pin != null && pending != null) {
+      setState(() => _finishWire(pin));
+      return;
+    }
+    // A junction can be dragged; clicked without moving, a wire starts from it.
+    final node = pin == null ? null : _nodeAt(p);
+    if (node != null) {
+      _nodeDown = pin;
+      if (!selection.contains(node.id)) {
+        setState(() {
+          selection
+            ..clear()
+            ..add(node.id);
+          selectedWire = null;
+        });
+      }
+      _startMove(p);
+      return;
+    }
     if (pin != null) {
       setState(() {
-        if (pending == null) {
-          pending = pin;
-          corners.clear();
-          selectedSymbol = null;
-          selectedWire = null;
-        } else {
-          _finishWire(pin);
-        }
+        pending = pin;
+        corners.clear();
+        selection.clear();
+        selectedWire = null;
       });
       return;
     }
@@ -351,53 +483,195 @@ class _RelayEditorState extends State<RelayEditor> {
     final s = symbolAt(p);
     if (s != null) {
       setState(() {
-        selectedSymbol = s.id;
+        if (additive) {
+          selection.contains(s.id) ? selection.remove(s.id) : selection.add(s.id);
+        } else if (!selection.contains(s.id)) {
+          selection
+            ..clear()
+            ..add(s.id);
+        }
         selectedWire = null;
       });
-      _dragging = s.id;
-      _dragStart = gridOf(p);
-      _dragOrigin = (s.x, s.y);
-      _dragBefore = jsonEncode(sheet.toJson());
+      if (selection.contains(s.id)) _startMove(p);
       return;
     }
     final w = wireAt(p);
+    if (w != null) {
+      setState(() {
+        selectedWire = w.id;
+        selection.clear();
+      });
+      // Dragging a wire moves the run under the pointer sideways.
+      final points = sheet.path(w);
+      final g = gridOf(p);
+      var best = 0;
+      var bestDistance = double.infinity;
+      for (var i = 0; i + 1 < points.length; i++) {
+        final d = _distance(g, points[i], points[i + 1]);
+        if (d < bestDistance) {
+          bestDistance = d;
+          best = i;
+        }
+      }
+      _segWire = w.id;
+      _segIndex = best;
+      _segPoints = points;
+      _segStart = g;
+      _segActive = false;
+      return;
+    }
     setState(() {
-      selectedWire = w?.id;
-      selectedSymbol = null;
+      if (!additive) selection.clear();
+      selectedWire = null;
+      _boxStart = p;
+      _boxEnd = p;
     });
-    if (w == null) _panning = true;
   }
 
   void _move(PointerMoveEvent e) {
     pointer = e.localPosition;
+    if (_rightDown) {
+      _rightTravel += e.delta.distance;
+      if (_rightTravel > 4) setState(() => pan += e.delta);
+      return;
+    }
     if (_panning) {
       setState(() => pan += e.delta);
       return;
     }
-    final id = _dragging;
-    if (id == null) return;
-    final s = sheet.symbol(id)!;
+    if (_boxStart != null) {
+      setState(() => _boxEnd = e.localPosition);
+      return;
+    }
+    if (_segWire != null) {
+      _dragWire(e.localPosition);
+      return;
+    }
+    if (!_movingSymbols) return;
+    if (_nodeDown != null && (e.localPosition - _downAt).distance < 4) return;
     final d = gridOf(e.localPosition) - _dragStart;
+    final dx = d.dx.round(), dy = d.dy.round();
     setState(() {
-      s.x = _dragOrigin.$1 + d.dx.round();
-      s.y = _dragOrigin.$2 + d.dy.round();
+      for (final entry in _dragOrigins.entries) {
+        final s = sheet.symbol(entry.key)!;
+        s.x = entry.value.$1 + dx;
+        s.y = entry.value.$2 + dy;
+      }
+      for (final entry in _bendOrigins.entries) {
+        final w = sheet.wires.firstWhere((w) => w.id == entry.key);
+        w.bends
+          ..clear()
+          ..addAll(entry.value.map((b) => b + Offset(dx.toDouble(), dy.toDouble())));
+      }
     });
+  }
+
+  /// Moves one run of a wire sideways, adding corners at its ends where they sit on a terminal.
+  void _dragWire(Offset screen) {
+    final g = gridOf(screen);
+    if (!_segActive) {
+      if ((screen - _downAt).distance < 4) return;
+      _segActive = true;
+      _dragBefore = jsonEncode(sheet.toJson());
+      final points = List.of(_segPoints);
+      var k = _segIndex;
+      // Keep the terminals where they are: start the moved run from a fresh corner at either end.
+      if (k == 0) {
+        points.insert(1, points[0]);
+        k = 1;
+      }
+      if (k + 1 == points.length - 1) points.insert(points.length - 1, points.last);
+      _segPoints = points;
+      _segIndex = k;
+    }
+    final points = List.of(_segPoints);
+    final a = points[_segIndex], b = points[_segIndex + 1];
+    final horizontal = (a.dy - b.dy).abs() < 0.001;
+    final d = g - _segStart;
+    final shift = horizontal ? Offset(0, d.dy.roundToDouble()) : Offset(d.dx.roundToDouble(), 0);
+    points[_segIndex] = a + shift;
+    points[_segIndex + 1] = b + shift;
+    final w = sheet.wires.firstWhere((w) => w.id == _segWire);
+    setState(() {
+      w.bends
+        ..clear()
+        ..addAll(_simplify(points).skip(1).take(math.max(0, _simplify(points).length - 2)));
+    });
+  }
+
+  /// A path without repeated points or corners in the middle of a straight run.
+  static List<Offset> _simplify(List<Offset> points) {
+    final out = <Offset>[];
+    for (final p in points) {
+      if (out.isNotEmpty && (out.last - p).distance < 0.001) continue;
+      if (out.length >= 2) {
+        final a = out[out.length - 2], b = out.last;
+        final straight = ((a.dx - b.dx).abs() < 0.001 && (b.dx - p.dx).abs() < 0.001) || ((a.dy - b.dy).abs() < 0.001 && (b.dy - p.dy).abs() < 0.001);
+        if (straight) out.removeLast();
+      }
+      out.add(p);
+    }
+    return out;
   }
 
   void _up(PointerEvent e) {
     _panning = false;
+    if (_rightDown) {
+      _rightDown = false;
+      if (_rightTravel <= 4) _cancel();
+      return;
+    }
     if (_held != null) {
       final s = sheet.symbol(_held!);
       if (s != null) _operate(s, false);
     }
-    if (_dragging != null) {
-      final s = sheet.symbol(_dragging!)!;
-      if ((s.x, s.y) != _dragOrigin && _dragBefore != null) {
+    final box = selectionBox;
+    if (box != null) {
+      setState(() {
+        if (box.width > 4 || box.height > 4) {
+          final a = gridOf(box.topLeft), b = gridOf(box.bottomRight);
+          final area = Rect.fromPoints(a, b);
+          for (final s in sheet.symbols) {
+            final inside = s.type == 'node' ? area.contains(s.pin('1')) : area.contains(s.rect.topLeft) && area.contains(s.rect.bottomRight);
+            if (inside) selection.add(s.id);
+          }
+        }
+        _boxStart = null;
+        _boxEnd = null;
+      });
+      return;
+    }
+    if (_segWire != null) {
+      if (_segActive && _dragBefore != null) {
         _undo.add(_dragBefore!);
         _redo.clear();
         dirty = true;
       }
-      _dragging = null;
+      _segWire = null;
+      _segActive = false;
+      _dragBefore = null;
+      setState(() {});
+      return;
+    }
+    if (_movingSymbols) {
+      final moved = _dragOrigins.entries.any((entry) {
+        final s = sheet.symbol(entry.key);
+        return s != null && (s.x, s.y) != entry.value;
+      });
+      if (moved && _dragBefore != null) {
+        _undo.add(_dragBefore!);
+        _redo.clear();
+        dirty = true;
+      } else if (_nodeDown != null) {
+        // A click on a junction without moving it starts a wire from it.
+        setState(() {
+          pending = _nodeDown;
+          corners.clear();
+          selection.clear();
+        });
+      }
+      _movingSymbols = false;
+      _nodeDown = null;
       _dragBefore = null;
     }
   }
@@ -512,6 +786,52 @@ class _RelayEditorState extends State<RelayEditor> {
     }
   }
 
+  /// The diagram as a picture: black on white, without grid, pins or live colours, two units of margin around it.
+  Future<Uint8List?> exportPng() async {
+    if (sheet.symbols.isEmpty) return null;
+    Rect? bounds;
+    void include(Rect r) => bounds = bounds == null ? r : bounds!.expandToInclude(r);
+    for (final s in sheet.symbols) {
+      var r = s.rect;
+      if (s.tag.isNotEmpty) r = Rect.fromLTRB(r.left, r.top, r.right + 0.5 + s.tag.length * 0.45, r.bottom);
+      if (s.type == 'text') r = Rect.fromLTWH(r.left, r.top, math.max(r.width, s.text.length * 0.42), r.height);
+      include(r);
+    }
+    for (final w in sheet.wires) {
+      for (final p in sheet.path(w)) {
+        include(Rect.fromLTWH(p.dx, p.dy, 0, 0));
+      }
+    }
+    final area = bounds!.inflate(2);
+    final zoomOut = math.min(2.0, 6000 / (math.max(area.width, area.height) * RelaySheet.unit));
+    final width = (area.width * RelaySheet.unit * zoomOut).ceil(), height = (area.height * RelaySheet.unit * zoomOut).ceil();
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.drawRect(Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()), Paint()..color = const Color(0xFFFFFFFF));
+    _SheetPainter(this, Tokens.light, false, pan: -area.topLeft * (RelaySheet.unit * zoomOut), zoom: zoomOut, export: true)
+        .paint(canvas, Size(width.toDouble(), height.toDouble()));
+    final image = await recorder.endRecording().toImage(width, height);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    return bytes?.buffer.asUint8List();
+  }
+
+  Future<void> _export(String format) async {
+    try {
+      final png = await exportPng();
+      if (png == null) {
+        _messenger.currentState?.showSnackBar(const SnackBar(content: Text('Lembar masih kosong.')));
+        return;
+      }
+      final saved = format == 'pdf'
+          ? await saveBytes(baseName: fileName, extension: 'pdf', label: 'Dokumen PDF', mimeType: 'application/pdf', bytes: pdfWithPicture(png))
+          : await saveBytes(baseName: fileName, extension: 'png', label: 'Gambar PNG', mimeType: 'image/png', bytes: png);
+      if (saved) _messenger.currentState?.showSnackBar(SnackBar(content: Text('Diagram diekspor ke ${format.toUpperCase()}.')));
+    } catch (error) {
+      _messenger.currentState?.showSnackBar(SnackBar(content: Text('Gagal mengekspor: $error')));
+    }
+  }
+
   void _newSheet() {
     if (simulating) toggleSim();
     if (sheet.symbols.isEmpty) return;
@@ -539,6 +859,12 @@ class _RelayEditorState extends State<RelayEditor> {
       rotateSelection();
     } else if (ctrl && key == LogicalKeyboardKey.keyD) {
       duplicateSelection();
+    } else if (ctrl && key == LogicalKeyboardKey.keyC) {
+      copySelection();
+    } else if (ctrl && key == LogicalKeyboardKey.keyV) {
+      pasteClipboard();
+    } else if (ctrl && key == LogicalKeyboardKey.keyA) {
+      selectAll();
     } else if (ctrl && key == LogicalKeyboardKey.keyZ) {
       undo();
     } else if (ctrl && key == LogicalKeyboardKey.keyY) {
@@ -610,6 +936,23 @@ class _RelayEditorState extends State<RelayEditor> {
             IconButton(key: const ValueKey('relay-new'), tooltip: 'Lembar baru', onPressed: _newSheet, icon: const Icon(Icons.note_add_outlined, size: 20)),
             IconButton(key: const ValueKey('relay-open'), tooltip: 'Buka (Ctrl+O)', onPressed: _open, icon: const Icon(Icons.folder_open_outlined, size: 20)),
             IconButton(key: const ValueKey('relay-save'), tooltip: 'Simpan (Ctrl+S)', onPressed: _save, icon: const Icon(Icons.save_outlined, size: 20)),
+            PopupMenuButton<String>(
+              key: const ValueKey('relay-export'),
+              tooltip: 'Ekspor gambar',
+              icon: const Icon(Icons.ios_share_outlined, size: 20),
+              onSelected: _export,
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'png', child: Text('Ekspor PNG')),
+                PopupMenuItem(value: 'pdf', child: Text('Ekspor PDF (A4)')),
+              ],
+            ),
+            IconButton(
+              key: const ValueKey('relay-numbers'),
+              tooltip: showNumbers ? 'Sembunyikan nomor terminal' : 'Tampilkan nomor terminal',
+              isSelected: showNumbers,
+              onPressed: () => setState(() => showNumbers = !showNumbers),
+              icon: const Icon(Icons.pin_outlined, size: 20),
+            ),
             const SizedBox(width: 4),
             IconButton(tooltip: 'Urungkan (Ctrl+Z)', onPressed: _undo.isEmpty || simulating ? null : undo, icon: const Icon(Icons.undo, size: 20)),
             IconButton(tooltip: 'Ulangi (Ctrl+Y)', onPressed: _redo.isEmpty || simulating ? null : redo, icon: const Icon(Icons.redo, size: 20)),
@@ -737,6 +1080,15 @@ class _RelayEditorState extends State<RelayEditor> {
           children.add(Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(w, style: uiText(12.5, tokens.warning, height: 1.35))));
         }
       }
+    } else if (selection.length > 1) {
+      children.add(Text('${selection.length} simbol dipilih', style: uiText(15, tokens.text, weight: 700)));
+      children.add(const SizedBox(height: 6));
+      children.add(Text('Seret salah satunya untuk menggeser semuanya. Ctrl+C dan Ctrl+V untuk menyalin.', style: uiText(12.5, tokens.textMuted, height: 1.4)));
+      children.add(const SizedBox(height: 14));
+      children.add(Wrap(spacing: 8, runSpacing: 8, children: [
+        OutlinedButton.icon(onPressed: duplicateSelection, icon: const Icon(Icons.copy_outlined, size: 16), label: const Text('Duplikat (Ctrl+D)')),
+        OutlinedButton.icon(onPressed: deleteSelection, icon: const Icon(Icons.delete_outline, size: 16), label: const Text('Hapus (Del)')),
+      ]));
     } else if (selectedSymbol != null && sheet.symbol(selectedSymbol!) != null) {
       final s = sheet.symbol(selectedSymbol!)!;
       children.add(Text(s.def.name, style: uiText(15, tokens.text, weight: 700)));
@@ -779,6 +1131,40 @@ class _RelayEditorState extends State<RelayEditor> {
             ),
         ]));
       }
+      if (s.type == 'lamp' || s.type == 'lamp_flash') {
+        children.add(label('Warna lampu'));
+        children.add(Wrap(spacing: 6, runSpacing: 6, children: [
+          for (final entry in kRelayLampColors.entries)
+            ChoiceChip(
+              key: ValueKey('lamp-${entry.key}'),
+              avatar: CircleAvatar(backgroundColor: entry.value.$2, radius: 6),
+              label: Text(entry.value.$1),
+              selected: (s.params['color'] ?? 'YE') == entry.key,
+              onSelected: (_) {
+                _snapshot();
+                setState(() => s.params['color'] = entry.key);
+              },
+            ),
+        ]));
+      }
+      if (relayHasContactNumbers(s.def)) {
+        children.add(label('Nomor urut kontak'));
+        children.add(_TagField(
+          key: ValueKey('seq-${s.id}-${s.params['seq']}'),
+          text: '${(s.params['seq'] as num?)?.toInt() ?? relayDefaultSequence(sheet, s)}',
+          numeric: true,
+          onSubmit: (v) {
+            final value = int.tryParse(v.trim());
+            if (value == null || value < 1 || value > 9 || value == ((s.params['seq'] as num?)?.toInt() ?? relayDefaultSequence(sheet, s))) return;
+            _snapshot();
+            setState(() => s.params['seq'] = value);
+          },
+        ));
+        children.add(Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text('Angka depan nomor terminal: 1 jadi 13-14, 4 jadi 43-44.', style: uiText(11.5, tokens.textMuted)),
+        ));
+      }
       if (s.type == 'text') {
         children.add(label('Teks'));
         children.add(_TagField(key: ValueKey('text-${s.id}'), text: s.text, onSubmit: (v) {
@@ -818,15 +1204,26 @@ class _RelayEditorState extends State<RelayEditor> {
       ]));
     } else if (selectedWire != null) {
       children.add(Text('Kabel', style: uiText(15, tokens.text, weight: 700)));
+      children.add(const SizedBox(height: 6));
+      children.add(Text('Seret kabel untuk menggeser jalurnya.', style: uiText(12.5, tokens.textMuted, height: 1.4)));
       children.add(const SizedBox(height: 12));
-      children.add(OutlinedButton.icon(onPressed: deleteSelection, icon: const Icon(Icons.delete_outline, size: 16), label: const Text('Hapus (Del)')));
+      children.add(Wrap(spacing: 8, runSpacing: 8, children: [
+        OutlinedButton.icon(
+          key: const ValueKey('relay-straighten'),
+          onPressed: straightenWire,
+          icon: const Icon(Icons.straighten, size: 16),
+          label: const Text('Luruskan'),
+        ),
+        OutlinedButton.icon(onPressed: deleteSelection, icon: const Icon(Icons.delete_outline, size: 16), label: const Text('Hapus (Del)')),
+      ]));
     } else {
       children.add(Text('Cara pakai', style: uiText(15, tokens.text, weight: 700)));
       for (final (title, text) in const [
         ('Menaruh simbol', 'Klik simbol di kiri lalu klik di lembar, atau seret ke lembar.'),
         ('Menyambung', 'Klik titik ujung simbol, lalu titik tujuan. Klik kiri di tempat kosong untuk membelokkan, klik di tengah kabel untuk bercabang, klik kanan untuk batal.'),
         ('Tag', 'Kontak mengikuti koil, timer, atau overload relay dengan tag yang sama, misalnya KM1.'),
-        ('Mengatur', 'R memutar, Ctrl+D menduplikat, Del menghapus, scroll untuk zoom, seret tempat kosong untuk menggeser lembar.'),
+        ('Mengatur', 'Seret tempat kosong untuk memilih banyak simbol, Shift+klik untuk menambah pilihan. Titik sambung dan kabel bisa diseret. R memutar, Ctrl+D menduplikat, Ctrl+C/Ctrl+V menyalin, Del menghapus.'),
+        ('Tampilan', 'Scroll untuk zoom, seret dengan klik kanan atau tombol tengah untuk menggeser lembar. Tombol ekspor menyimpan diagram sebagai PNG atau PDF.'),
         ('Simulasi', 'Tekan Simulasi, lalu klik tombol dan saklar di lembar. Tombol tekan aktif selama ditahan; selektor, tombol darurat dan limit switch tetap di posisinya; MCB, fuse, RCD dan overload relay bisa dimatikan atau di-trip lalu dinyalakan lagi.'),
       ]) {
         children.add(label(title));
@@ -1108,7 +1505,9 @@ void drawRelaySymbol(Canvas c, RelaySymbol s, RelayLook look, Color ink, {bool p
       l(1, 0, 1, 1.25);
       l(1, 2.75, 1, 4);
       final lit = look.on && (s.type == 'lamp' || look.flash);
-      if (lit) c.drawCircle(const Offset(1, 2), 0.75, Paint()..color = _lit);
+      final colour = s.params['color'] as String?;
+      if (lit) c.drawCircle(const Offset(1, 2), 0.75, Paint()..color = kRelayLampColors[colour]?.$2 ?? _lit);
+      if (colour != null) text(colour, const Offset(0.15, 3.05), 0.42);
       c.drawCircle(const Offset(1, 2), 0.75, line);
       l(0.47, 1.47, 1.53, 2.53);
       l(0.47, 2.53, 1.53, 1.47);
@@ -1328,84 +1727,115 @@ bool _sourceLive(RelaySymbol s, RelayResult r) {
   return false;
 }
 
+/// Paints the sheet. On screen it follows the editor's view, selection and simulation; for export it draws the bare
+/// diagram (no grid, pins, selection or live colours) at the given [pan] and [zoom].
 class _SheetPainter extends CustomPainter {
-  _SheetPainter(this.e, this.tokens, this.dark);
+  _SheetPainter(this.e, this.tokens, this.dark, {Offset? pan, double? zoom, this.export = false})
+      : pan = pan ?? e.pan,
+        zoom = zoom ?? e.zoom;
 
   final _RelayEditorState e;
   final Tokens tokens;
   final bool dark;
+  final Offset pan;
+  final double zoom;
+  final bool export;
+
+  Offset screenOf(Offset grid) => grid * (zoom * RelaySheet.unit) + pan;
+  Offset gridOf(Offset screen) => (screen - pan) / (zoom * RelaySheet.unit);
 
   @override
   void paint(Canvas canvas, Size size) {
-    final scale = e.zoom * RelaySheet.unit;
-    // Grid dots every unit, heavier every 5.
-    final dot = Paint()..color = tokens.gridDot;
-    final start = e.gridOf(Offset.zero), end = e.gridOf(Offset(size.width, size.height));
-    if (scale >= 8) {
+    final sheet = e.sheet;
+    final scale = zoom * RelaySheet.unit;
+    if (!export && scale >= 8) {
+      // Grid dots every unit, heavier every 5.
+      final dot = Paint()..color = tokens.gridDot;
+      final start = gridOf(Offset.zero), end = gridOf(Offset(size.width, size.height));
       for (var gx = start.dx.floor(); gx <= end.dx.ceil(); gx++) {
         for (var gy = start.dy.floor(); gy <= end.dy.ceil(); gy++) {
           final major = gx % 5 == 0 && gy % 5 == 0;
-          canvas.drawCircle(e.screenOf(Offset(gx.toDouble(), gy.toDouble())), major ? 1.5 : 0.8, dot);
+          canvas.drawCircle(screenOf(Offset(gx.toDouble(), gy.toDouble())), major ? 1.5 : 0.8, dot);
         }
       }
     }
-    final r = e.result;
+    final r = export ? null : e.result;
     final ink = tokens.text;
+    final muted = tokens.textMuted;
     // Wires, coloured by the supply on them while simulating.
-    final wireWidth = (2.2 * e.zoom).clamp(1.4, 4.0);
+    final wireWidth = (2.2 * zoom).clamp(1.4, 6.0);
     final endsAt = <String, int>{};
-    for (final w in e.sheet.wires) {
+    final crossings = relayWireCrossings(sheet);
+    final hop = (5 * zoom).clamp(3.0, 12.0);
+    for (final w in sheet.wires) {
       endsAt[w.a.key] = (endsAt[w.a.key] ?? 0) + 1;
       endsAt[w.b.key] = (endsAt[w.b.key] ?? 0) + 1;
-      final points = e.sheet.path(w).map(e.screenOf).toList();
+      final points = sheet.path(w).map(screenOf).toList();
+      final path = _wirePath(points, [for (final c in crossings[w.id] ?? const <Offset>[]) screenOf(c)], hop);
       var color = ink;
       if (r != null) {
         final label = r.labels[w.a.key];
         color = label == null ? tokens.deadWire : (label == 'short' ? tokens.error : kLiveColors[label] ?? ink);
       }
-      if (w.id == e.selectedWire) {
-        canvas.drawPoints(PointMode.polygon, points, Paint()
+      if (!export && w.id == e.selectedWire) {
+        canvas.drawPath(path, Paint()
           ..color = tokens.accent
+          ..style = PaintingStyle.stroke
           ..strokeWidth = wireWidth + 4
-          ..strokeCap = StrokeCap.round);
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round);
       }
-      canvas.drawPoints(PointMode.polygon, points, Paint()
+      canvas.drawPath(path, Paint()
         ..color = color
+        ..style = PaintingStyle.stroke
         ..strokeWidth = r != null && r.labels[w.a.key] != null ? wireWidth + 1 : wireWidth
-        ..strokeCap = StrokeCap.round);
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round);
     }
     // Junction dots where three or more wires meet.
-    for (final s in e.sheet.symbols) {
+    for (final s in sheet.symbols) {
       for (final pin in s.def.pins.keys) {
-        if ((endsAt['${s.id}:$pin'] ?? 0) + (s.type == 'node' ? 0 : 1) >= 3 || (s.type == 'node' && (endsAt['${s.id}:$pin'] ?? 0) >= 3)) {
+        final count = (endsAt['${s.id}:$pin'] ?? 0) + (s.type == 'node' ? 0 : 1);
+        if (count >= 3) {
           final label = r?.labels['${s.id}:$pin'];
-          canvas.drawCircle(e.screenOf(s.pin(pin)), (3.2 * e.zoom).clamp(2.5, 6.0), Paint()..color = label == null ? ink : kLiveColors[label] ?? ink);
+          canvas.drawCircle(screenOf(s.pin(pin)), (3.2 * zoom).clamp(2.5, 8.0), Paint()..color = label == null ? ink : kLiveColors[label] ?? ink);
         }
+      }
+    }
+    // Selected junctions.
+    if (!export) {
+      for (final s in sheet.symbols.where((s) => s.type == 'node' && e.selection.contains(s.id))) {
+        canvas.drawCircle(screenOf(s.pin('1')), 7, Paint()
+          ..color = tokens.accent
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2);
       }
     }
     // Symbols.
     final now = e._now;
-    for (final s in e.sheet.symbols) {
+    final numberSize = (9.5 * zoom).clamp(7.0, 20.0);
+    for (final s in sheet.symbols) {
       if (s.type == 'node') continue;
       final look = RelayLook(
         poles: r?.actuated[s.id],
         on: r != null && (r.loadsOn.contains(s.id) || (s.type == 'diode' && r.closed.contains(s.id)) || _sourceLive(s, r)),
         motor: r?.motors[s.id] ?? 0,
         mode: r?.motorModes[s.id],
-        position: e.sim?.positions[s.id] ?? 0,
+        position: r == null ? 0 : e.sim?.positions[s.id] ?? 0,
         spin: now * 6,
         flash: (now * 2).floor().isEven,
       );
-      final selected = s.id == e.selectedSymbol;
+      final selected = !export && e.selection.contains(s.id);
       if (selected) {
-        final rect = Rect.fromPoints(e.screenOf(s.rect.topLeft), e.screenOf(s.rect.bottomRight)).inflate(5);
+        final rect = Rect.fromPoints(screenOf(s.rect.topLeft), screenOf(s.rect.bottomRight)).inflate(5);
         canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(3)), Paint()
           ..color = tokens.accent
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.5);
       }
       canvas.save();
-      canvas.translate(e.screenOf(Offset(s.x.toDouble(), s.y.toDouble())).dx, e.screenOf(Offset(s.x.toDouble(), s.y.toDouble())).dy);
+      final origin = screenOf(Offset(s.x.toDouble(), s.y.toDouble()));
+      canvas.translate(origin.dx, origin.dy);
       canvas.scale(scale);
       final w = s.def.size.width, h = s.def.size.height;
       switch (s.rotation % 4) {
@@ -1427,34 +1857,58 @@ class _SheetPainter extends CustomPainter {
       }
       drawRelaySymbol(canvas, s, look, symbolInk);
       canvas.restore();
+      // Terminal numbers beside each terminal, inside the symbol and upright.
+      if (e.showNumbers && !const {'supply', 'supply3', 'supply3n', 'earth', 'text'}.contains(s.type)) {
+        for (final pin in s.def.pins.keys) {
+          final local = s.def.pins[pin]!;
+          final down = local.dy <= 0.01 ? 1.0 : (local.dy >= h - 0.01 ? -1.0 : 0.0);
+          if (down == 0) continue;
+          var v = Offset(-0.18, 0.62 * down);
+          v = switch (s.rotation % 4) { 1 => Offset(-v.dy, v.dx), 2 => -v, 3 => Offset(v.dy, -v.dx), _ => v };
+          final tp = TextPainter(
+            text: TextSpan(text: relayPinLabel(sheet, s, pin), style: plateText(numberSize, muted, weight: 600)),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          final at = screenOf(s.pin(pin) + v);
+          final dx = v.dx < -0.01 ? -tp.width : (v.dx > 0.01 ? 0.0 : -tp.width / 2);
+          tp.paint(canvas, at + Offset(dx, -tp.height / 2));
+        }
+      }
       // The tag beside the symbol, upright whatever the rotation.
       if (s.tag.isNotEmpty) {
         final tp = TextPainter(
-          text: TextSpan(text: s.tag, style: plateText((13 * e.zoom).clamp(9.0, 22.0), selected ? tokens.accent : ink, weight: 700)),
+          text: TextSpan(text: s.tag, style: plateText((13 * zoom).clamp(9.0, 26.0), selected ? tokens.accent : ink, weight: 700)),
           textDirection: TextDirection.ltr,
         )..layout();
         final rect = s.rect;
-        final at = e.screenOf(Offset(rect.right, rect.top + rect.height / 2)) + Offset(4, -tp.height / 2);
+        final at = screenOf(Offset(rect.right, rect.top + rect.height / 2)) + Offset(4, -tp.height / 2);
         tp.paint(canvas, at);
         if (r != null && kRelayTimers.contains(s.type)) {
           final t = e.sim!.timerElapsed(s.tag, now);
           if (t != null) {
             final tt = TextPainter(
-              text: TextSpan(text: '${t.clamp(0, s.seconds).toStringAsFixed(1)} s', style: plateText((12 * e.zoom).clamp(9.0, 18.0), tokens.run, weight: 700)),
+              text: TextSpan(text: '${t.clamp(0, s.seconds).toStringAsFixed(1)} s', style: plateText((12 * zoom).clamp(9.0, 18.0), tokens.run, weight: 700)),
               textDirection: TextDirection.ltr,
             )..layout();
             tt.paint(canvas, at + Offset(0, tp.height));
           }
+        } else if (kRelayTimers.contains(s.type)) {
+          final tt = TextPainter(
+            text: TextSpan(text: '${s.seconds.toStringAsFixed(s.seconds % 1 == 0 ? 0 : 1)} s', style: plateText((11 * zoom).clamp(8.0, 20.0), muted, weight: 600)),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          tt.paint(canvas, at + Offset(0, tp.height));
         }
       }
     }
+    if (export) return;
     // Pins while editing, the hovered one larger.
     if (r == null) {
       final hover = e.pointer == null ? null : e.pinAt(e.pointer!);
-      for (final s in e.sheet.symbols) {
+      for (final s in sheet.symbols) {
         if (s.type == 'node') continue;
         for (final pin in s.def.pins.keys) {
-          final p = e.screenOf(s.pin(pin));
+          final p = screenOf(s.pin(pin));
           final active = hover == RelayEnd(s.id, pin) || e.pending == RelayEnd(s.id, pin);
           canvas.drawCircle(p, active ? 5 : 2.8, Paint()
             ..color = active ? tokens.accent : tokens.panel
@@ -1469,10 +1923,10 @@ class _SheetPainter extends CustomPainter {
     // The wire being drawn, through its bends to the pointer.
     final pending = e.pending;
     if (pending != null && e.pointer != null) {
-      final points = <Offset>[e.screenOf(e.sheet.endPoint(pending))];
+      final points = <Offset>[screenOf(sheet.endPoint(pending))];
       final target = e.pinAt(e.pointer!);
-      final last = target != null ? e.screenOf(e.sheet.endPoint(target)) : e.screenOf(e._snap(e.gridOf(e.pointer!)));
-      for (final next in [...e.corners.map(e.screenOf), last]) {
+      final last = target != null ? screenOf(sheet.endPoint(target)) : screenOf(e._snap(gridOf(e.pointer!)));
+      for (final next in [...e.corners.map(screenOf), last]) {
         final prev = points.last;
         if ((prev.dx - next.dx).abs() > 0.5 && (prev.dy - next.dy).abs() > 0.5) points.add(Offset(prev.dx, next.dy));
         points.add(next);
@@ -1487,16 +1941,46 @@ class _SheetPainter extends CustomPainter {
     if (placing != null && e.pointer != null) {
       final (type, preset) = _RelayEditorState._item(placing);
       final def = kRelayTypeById[type]!;
-      final g = e.gridOf(e.pointer!);
+      final g = gridOf(e.pointer!);
       final at = e._snap(Offset(g.dx - def.size.width / 2, g.dy - def.size.height / 2));
       canvas.save();
-      final p = e.screenOf(at);
+      final p = screenOf(at);
       canvas.translate(p.dx, p.dy);
       canvas.scale(scale);
       drawRelaySymbol(canvas, RelaySymbol(id: 0, type: type, tag: '', x: 0, y: 0, params: {'supply': ?preset}), const RelayLook(),
           tokens.accent.withValues(alpha: 0.7));
       canvas.restore();
     }
+    // The selection box being dragged.
+    final box = e.selectionBox;
+    if (box != null) {
+      canvas.drawRect(box, Paint()..color = tokens.accent.withValues(alpha: 0.08));
+      canvas.drawRect(box, Paint()
+        ..color = tokens.accent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1);
+    }
+  }
+
+  /// A wire through its points, hopping over the wires it crosses on its horizontal runs.
+  static Path _wirePath(List<Offset> points, List<Offset> hops, double radius) {
+    final path = Path()..moveTo(points.first.dx, points.first.dy);
+    for (var i = 0; i + 1 < points.length; i++) {
+      final a = points[i], b = points[i + 1];
+      if (hops.isNotEmpty && (a.dy - b.dy).abs() < 0.5) {
+        final dir = b.dx > a.dx ? 1.0 : -1.0;
+        final xs = [
+          for (final h in hops)
+            if ((h.dy - a.dy).abs() < 0.5 && (h.dx - a.dx) * dir > radius && (b.dx - h.dx) * dir > radius) h.dx,
+        ]..sort((p, q) => dir > 0 ? p.compareTo(q) : q.compareTo(p));
+        for (final x in xs) {
+          path.lineTo(x - radius * dir, a.dy);
+          path.arcToPoint(Offset(x + radius * dir, a.dy), radius: Radius.circular(radius), clockwise: dir > 0);
+        }
+      }
+      path.lineTo(b.dx, b.dy);
+    }
+    return path;
   }
 
   @override

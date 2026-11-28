@@ -185,7 +185,7 @@ class Solver {
       var changed = false;
       for (final device in project.devices) {
         final def = defs[device.defId]!;
-        final next = _nextState(device, def, states[device.id]!, nets, plc);
+        final next = def.isAuxBlock ? _auxState(project, device, states) : _nextState(device, def, states[device.id]!, nets, plc);
         if (next != states[device.id]) {
           states[device.id] = next;
           changed = true;
@@ -202,6 +202,17 @@ class Solver {
   }
 
   LadderProgram programOf(PlacedDevice device) => LadderProgram.of(device.data);
+
+  /// An auxiliary block clipped onto a contactor (or MPCB, MCB) is "closed" while its host's main contacts are, and
+  /// "on" (at rest) otherwise, including when it is not clipped onto anything.
+  String _auxState(Project project, PlacedDevice block, Map<int, String> states) {
+    final hostId = (block.data['mounted_on'] as num?)?.toInt();
+    final host = hostId == null ? null : project.devices.where((d) => d.id == hostId).firstOrNull;
+    if (host == null) return 'on';
+    final hDef = defs[host.defId]!;
+    final main = hDef.contacts.where((c) => c.a == '1' || c.b == '1').firstOrNull ?? hDef.contacts.firstOrNull;
+    return main != null && main.closedIn.contains(states[host.id]) ? 'closed' : 'on';
+  }
 
   LadderScan _scan(PlacedDevice device, String state, _Nets nets, PlcInputs plc) {
     final def = defs[device.defId]!;
@@ -451,6 +462,24 @@ Stress? _frequency(String? kind, double hertz, double volts) {
   return Stress(seconds, hertz < 45 ? DamageCause.lowFrequency : DamageCause.highFrequency, volts: volts, hertz: hertz);
 }
 
+/// What a battery holder gives: its cells in series, a cell put in backwards counting against the others; nothing
+/// while any slot is empty, as the series chain is broken.
+double batteryHolderVolts(Project project, Map<String, DeviceDef> defs, PlacedDevice holder) {
+  final slots = defs[holder.defId]!.batterySlots;
+  if (slots == null) return 0;
+  final cells = <int, PlacedDevice>{
+    for (final cell in project.devices)
+      if ((cell.data['mounted_on'] as num?)?.toInt() == holder.id && cell.data['slot'] != null) (cell.data['slot'] as num).toInt(): cell,
+  };
+  if (cells.length < slots.length) return 0;
+  var volts = 0.0;
+  for (final cell in cells.values) {
+    final v = defs[cell.defId]!.dcVolts;
+    volts += cell.data['flipped'] == true ? -v : v;
+  }
+  return volts;
+}
+
 /// The contactor-to-relay connections of overload relays plugged under a contactor: its 2/4/6 terminals carry
 /// straight on into the relay's 1/3/5 pins, with no wire drawn, as in a real starter.
 Iterable<(String, String)> seatedLinks(Project project) sync* {
@@ -643,11 +672,20 @@ class _Nets {
       final def = defs[device.defId]!;
       if (def.kind == 'psu' && states[device.id] != 'on') continue;
       if (states[device.id] == kExploded) continue;
+      // A cell in a holder supplies through the holder.
+      if (def.isBattery && device.data['mounted_on'] != null) continue;
+      double? holder;
+      if (def.batterySlots != null) {
+        holder = batteryHolderVolts(project, defs, device);
+        if (holder == 0) continue;
+      }
       def.outputs.forEach((terminal, given) {
         var label = given;
+        // More cells backwards than forwards: the holder's polarity is reversed.
+        if (holder != null && holder < 0) label = given == 'DC+' ? 'DC-' : 'DC+';
         if (label == 'DC+') {
           // Each DC supply's positive is labelled with its voltage, so 12, 24 and 48 V nets stay apart.
-          final volts = def.isAdjustable ? device.number('voltage', def.dcVolts) : def.dcVolts;
+          final volts = holder?.abs() ?? (def.isAdjustable ? device.number('voltage', def.dcVolts) : def.dcVolts);
           if (volts <= 0) return;
           label = dcPlusLabel(volts);
         }

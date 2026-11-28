@@ -20,6 +20,8 @@ It was made for vocational students and the teachers who train them, so the inte
 - Every wire carries a printed number marker at both ends. Wires on one potential share a number; wires from the supply take the phase name (L1, L2, L3, N, PE).
 - Automatic layout (Alat, Tata letak otomatis) puts the power circuit top to bottom on the left and the controls on the right, ordered so wires drop straight down.
 - Parts dropped near a DIN rail clip onto it. A thermal overload relay pushed under a contactor plugs into it, as on a real starter, with no wires between them.
+- Auxiliary contact blocks clip onto the front or side of a contactor (or an MPCB or MCB) and switch with it: their NO contacts make and their NC contacts break when it pulls in. The Schneider LC1D09 with a LADN22 and the CHINT NXC-32 with an F4-22 are drawn as one part once the block is fitted.
+- AA cells go into 2x and 4x battery holders slot by slot. The holder gives 1.5 V per cell in series, nothing while a slot is empty, and less with a cell put in backwards. Small 3 V and 6 V lamps, buzzers and motors run from them.
 - Parts can be resized from their corner grip or the size slider; terminals and wires follow.
 - Ready-made circuits to start from: a lamp through a contactor, a DOL starter, forward and reverse, automatic star-delta, PLC start-stop, PLC star-delta, 24 V DC control, a DC motor H-bridge, and a meter bench.
 
@@ -46,7 +48,10 @@ It was made for vocational students and the teachers who train them, so the inte
 - Wires go point to point: click a terminal, click to bend, click the target terminal, or click the middle of a wire to branch from it.
 - Contacts follow the coil, timer or overload relay with the same tag (KM1, KT1, F1).
 - Press Simulasi and operate the sheet: buttons act while held, selectors and emergency stops stay where they are put, breakers switch off and trip. Live wires take the colour of their phase, coils and lamps light, motors turn and show forward or reverse, star or delta. A short trips the breaker feeding it, and an earth fault trips the RCD.
-- Diagrams save as `.bwrelay` files.
+- Terminal numbers are printed on every symbol, with auxiliary contacts numbered in turn per contactor (13-14, 21-22, 33-34) and timer contacts 55-58 or 65-68.
+- Pilot lamps can be red, green, yellow, blue or white. Wires that cross without joining hop over each other, so only junction dots connect.
+- Box select, copy and paste with new tags, dragging junctions and wire runs.
+- Diagrams save as `.bwrelay` files and export as PNG or A4 PDF.
 
 **AI assistant (optional)**
 - Works with your own API key on any Anthropic-compatible or OpenAI-compatible endpoint (Claude, GPT, DeepSeek and others). The key stays on your computer, encrypted with Windows DPAPI.

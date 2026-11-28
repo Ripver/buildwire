@@ -83,7 +83,9 @@ class _CanvasViewState extends State<CanvasView> with SingleTickerProviderStateM
       for (final rank in const [0, 1]) ...app.project.devices.where((d) => app.defOf(d).layerRank == rank),
       // Overload relays plugged under a contactor go behind it, so their pins and clips are hidden by it.
       ...app.project.devices.where(app.isSeated),
-      ...app.project.devices.where((d) => app.defOf(d).layerRank == 2 && !app.isSeated(d)),
+      ...app.project.devices.where((d) => app.defOf(d).layerRank == 2 && !app.isSeated(d) && !app.isMountedAux(d)),
+      // Auxiliary blocks clipped on a contactor sit on top of it.
+      ...app.project.devices.where(app.isMountedAux),
     ];
     final wire = app.selectedWireObject;
     return LayoutBuilder(
@@ -144,7 +146,8 @@ class _CanvasViewState extends State<CanvasView> with SingleTickerProviderStateM
                         if (app.running) IgnorePointer(child: CustomPaint(painter: _LivePainter(app, tokens))),
                         if (!app.running) IgnorePointer(child: CustomPaint(painter: _StaticPartsPainter(app))),
                         for (final device in ordered)
-                          if (!app.defOf(device).isBackLayer && !app.defOf(device).isJunction) _TagLabel(app: app, device: device),
+                          // A block drawn inside its contactor's picture, or a cell in a holder, goes by its host's tag.
+                          if (!app.defOf(device).isBackLayer && !app.defOf(device).isJunction && !app.isAssembledBlock(device)) _TagLabel(app: app, device: device),
                         for (final device in ordered)
                           if (app.defOf(device).meter != null) _MeterDisplay(app: app, device: device),
                         for (final device in ordered)
@@ -315,15 +318,92 @@ class _DeviceViewState extends State<_DeviceView> {
           child: Container(
             key: ValueKey('device-${device.tag}'),
             foregroundDecoration: selected ? BoxDecoration(border: Border.all(color: tokens.accent, width: 2), borderRadius: BorderRadius.circular(Radii.control)) : null,
-            child: _scorch(
-              app.stateOf(device) == 'exploded',
-              def.isRaster
-                  ? Image.asset(def.assetFor(app.stateOf(device)), fit: BoxFit.fill, width: width, height: height)
-                  : SvgPicture.asset(def.assetFor(app.stateOf(device)), fit: BoxFit.fill, width: width, height: height),
+            // A block shown inside its contactor's combined picture keeps its terminals and can still be dragged off,
+            // but is not drawn itself.
+            child: Opacity(
+              opacity: app.isAssembledBlock(device) ? 0 : 1,
+              child: _raised(
+                app.isMountedAux(device) && !app.isAssembledBlock(device),
+                app.zoom,
+                _scorch(
+                  app.stateOf(device) == 'exploded',
+                  def.batterySlots != null
+                      ? _batteryHolder(app, device, def, width, height)
+                      : def.isRaster
+                          ? Image.asset(_artFor(app, device, def), fit: BoxFit.fill, width: width, height: height, gaplessPlayback: true)
+                          : SvgPicture.asset(def.assetFor(app.stateOf(device)), fit: BoxFit.fill, width: width, height: height),
+                ),
+              ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  /// A battery holder: the empty holder, with each filled slot shown from the picture of the holder full. A cell put in
+  /// backwards shows turned round.
+  static Widget _batteryHolder(AppState app, PlacedDevice holder, DeviceDef def, double width, double height) {
+    final cells = app.batteriesIn(holder);
+    final slots = def.batterySlots!;
+    final full = def.batteryFullArt;
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Image.asset(def.assetFor(app.stateOf(holder)), fit: BoxFit.fill, width: width, height: height, gaplessPlayback: true),
+        if (full != null)
+          for (final entry in cells.entries)
+            if (entry.key < slots.length)
+              Positioned.fill(
+                child: ClipRect(
+                  clipper: _SlotClip(Rect.fromLTWH(
+                    (slots[entry.key]['x'] as num) * width,
+                    (slots[entry.key]['y'] as num) * height,
+                    (slots[entry.key]['w'] as num) * width,
+                    (slots[entry.key]['h'] as num) * height,
+                  )),
+                  child: Transform(
+                    origin: Offset(
+                      ((slots[entry.key]['x'] as num) + (slots[entry.key]['w'] as num) / 2) * width,
+                      ((slots[entry.key]['y'] as num) + (slots[entry.key]['h'] as num) / 2) * height,
+                    ),
+                    transform: entry.value.data['flipped'] == true ? (Matrix4.identity()..rotateZ(math.pi)) : Matrix4.identity(),
+                    child: Image.asset('assets/devices/$full', fit: BoxFit.fill, width: width, height: height, gaplessPlayback: true),
+                  ),
+                ),
+              ),
+      ],
+    );
+  }
+
+  /// The picture of a part: its own, or the combined one of a contactor with its matching block fitted.
+  static String _artFor(AppState app, PlacedDevice device, DeviceDef def) {
+    final own = def.assetFor(app.stateOf(device));
+    final combined = app.assemblyArt(device);
+    if (combined == null) return own;
+    final art = app.defs[combined];
+    return art == null ? own : art.assetFor(app.stateOf(device));
+  }
+
+  /// A part clipped onto another (an auxiliary block on a contactor) stands off it: a soft shadow in its own shape
+  /// falls on the part below.
+  static Widget _raised(bool raised, double zoom, Widget art) {
+    if (!raised) return art;
+    return Stack(
+      clipBehavior: Clip.none,
+      fit: StackFit.passthrough,
+      children: [
+        Positioned.fill(
+          child: Transform.translate(
+            offset: Offset(1.5 * zoom, 3.5 * zoom),
+            child: ImageFiltered(
+              imageFilter: ui.ImageFilter.blur(sigmaX: 3 * zoom, sigmaY: 3 * zoom),
+              child: ColorFiltered(colorFilter: const ColorFilter.mode(Color(0x8C000000), BlendMode.srcIn), child: art),
+            ),
+          ),
+        ),
+        art,
+      ],
     );
   }
 
@@ -2312,4 +2392,17 @@ class _WirePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_WirePainter old) => true;
+}
+
+/// Clips to one slot of a battery holder.
+class _SlotClip extends CustomClipper<Rect> {
+  const _SlotClip(this.rect);
+
+  final Rect rect;
+
+  @override
+  Rect getClip(Size size) => rect;
+
+  @override
+  bool shouldReclip(_SlotClip old) => old.rect != rect;
 }
