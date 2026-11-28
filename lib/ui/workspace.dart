@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../app_state.dart';
 import '../file_io.dart';
 import '../model/device_def.dart';
+import '../updater.dart' show kAppVersion;
 import 'ai_chat_panel.dart';
 import 'ai_settings_dialog.dart';
 import 'canvas_view.dart';
@@ -15,6 +16,7 @@ import 'scada.dart';
 import 'swarm_overlay.dart';
 import 'templates_dialog.dart';
 import 'theme.dart';
+import 'update_dialog.dart';
 
 class Workspace extends StatefulWidget {
   const Workspace({super.key, required this.app});
@@ -391,6 +393,7 @@ class _Toolbar extends StatelessWidget {
           item('Ekspor gambar PNG', app.project.isEmpty ? null : onExportPng),
         ]),
         menu('Bantuan', [
+          item('Cek update', () => showUpdateCheck(context), key: const ValueKey('check-update')),
           item('Tentang', () => _showAbout(context)),
         ]),
       ],
@@ -546,7 +549,7 @@ class _Toolbar extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Versi 1.4', style: uiText(13, tokens.textMuted)),
+              Text('Versi $kAppVersion', style: uiText(13, tokens.textMuted)),
               const SizedBox(height: 14),
               Text(
                 'Simulator menghitung tegangan, arus, dan daya pada kondisi tunak dengan beban impedansi tetap. Jatuh tegangan, '
@@ -567,7 +570,7 @@ class _Toolbar extends StatelessWidget {
         ),
         actions: [
           TextButton(
-            onPressed: () => showLicensePage(context: context, applicationName: 'BuildWire', applicationVersion: '1.0'),
+            onPressed: () => showLicensePage(context: context, applicationName: 'BuildWire', applicationVersion: kAppVersion),
             child: const Text('Lisensi'),
           ),
           FilledButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Tutup')),

@@ -73,7 +73,7 @@ It was made for vocational students and the teachers who train them, so the inte
 2. Run it. It installs for your Windows account only and does not ask for administrator rights.
 3. The installer is not code-signed yet, so SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-Installing a newer version over an older one keeps your settings. When you uninstall, you are asked whether to delete the settings and the stored API key too.
+From version 1.4.0, **Bantuan → Cek update** (or **Cek update** on the start page) looks for a newer release, downloads its installer and runs it. Installing a newer version over an older one keeps your settings. When you uninstall, you are asked whether to delete the settings and the stored API key too.
 
 ## Limits
 

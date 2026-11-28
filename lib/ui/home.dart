@@ -9,6 +9,7 @@ import '../templates.dart';
 import 'plc_editor.dart';
 import 'spark_wordmark.dart';
 import 'theme.dart';
+import 'update_dialog.dart';
 
 /// The start screen. Left: what the app is and the ways in (the canvas is the one primary action). Right: the
 /// ready-made circuits as a grouped list, each with its real part and wire count.
@@ -284,6 +285,7 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           Text('Ctrl+O membuka file proyek', style: uiText(12, tokens.textMuted)),
           const Spacer(),
+          TextButton(key: const ValueKey('home-update'), onPressed: () => showUpdateCheck(context), child: const Text('Cek update')),
           TextButton(key: const ValueKey('home-site'), onPressed: _openSite, child: const Text('rifqi.id')),
         ],
       ),
