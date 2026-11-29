@@ -349,6 +349,15 @@ def _digits(terminal):
     return "".join(ch for ch in terminal if ch.isdigit())
 
 
+def fix_busbar(dev):
+    """A neutral or earth busbar is one bar of metal: every terminal on it is joined, not just the first two."""
+    if not dev["id"].startswith(("barra_de_neutro", "barra_de_tierra")):
+        return
+    ids = [t["id"] for t in dev["terminals"]]
+    states = list(dev["states"])
+    dev["behavior"]["contacts"] = [{"a": ids[0], "b": other, "closed": states} for other in ids[1:]]
+
+
 def fix_contacts(dev):
     """Puts break (NC) contacts the right way round: closed at rest, open when the button or switch is operated."""
     behavior = dev["behavior"]
@@ -856,6 +865,7 @@ def main():
         add_controls(dev)
         aux_block(dev)
         fix_contacts(dev)
+        fix_busbar(dev)
         if dev["id"] in GROUP_OVERRIDES:
             dev["group"] = GROUP_OVERRIDES[dev["id"]]
         kept.append(dev)

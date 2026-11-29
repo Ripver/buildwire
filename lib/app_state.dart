@@ -1037,7 +1037,8 @@ class AppState extends ChangeNotifier {
       final railRect = _deviceRect(candidate);
       if (rect.center.dx < railRect.left || rect.center.dx > railRect.right) continue;
       final distance = (rect.center.dy - railRect.center.dy).abs();
-      if (distance <= math.max(_railReach, def.height / 2) && distance < best) {
+      // Tall parts (a 72 mm busbar) reach a little further, but not half their height, or they could never leave.
+      if (distance <= math.max(_railReach, math.min(def.height / 2, 80)) && distance < best) {
         best = distance;
         rail = candidate;
       }

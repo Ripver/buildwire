@@ -1625,12 +1625,23 @@ class _HmiButton extends StatelessWidget {
   }
 }
 
-class _TerminalDot extends StatelessWidget {
+class _TerminalDot extends StatefulWidget {
   const _TerminalDot({required this.app, required this.ref, required this.tag});
 
   final AppState app;
   final TerminalRef ref;
   final String tag;
+
+  @override
+  State<_TerminalDot> createState() => _TerminalDotState();
+}
+
+class _TerminalDotState extends State<_TerminalDot> {
+  Offset _moved = Offset.zero;
+
+  AppState get app => widget.app;
+  TerminalRef get ref => widget.ref;
+  String get tag => widget.tag;
 
   @override
   Widget build(BuildContext context) {
@@ -1652,6 +1663,20 @@ class _TerminalDot extends StatelessWidget {
             key: ValueKey('terminal-$tag-${ref.terminal}'),
             behavior: HitTestBehavior.opaque,
             onTap: () => app.tapTerminal(ref),
+            // A part covered in terminals (a busbar) can still be dragged by any of them.
+            onPanStart: app.running
+                ? null
+                : (_) {
+                    app.beginMove(ref.deviceId);
+                    _moved = Offset.zero;
+                  },
+            onPanUpdate: app.running
+                ? null
+                : (details) {
+                    _moved += details.delta / app.zoom;
+                    app.moveSelectionBy(_moved);
+                  },
+            onPanEnd: app.running ? null : (_) => app.endMove(),
             child: Center(
               child: Container(
                 width: dot,

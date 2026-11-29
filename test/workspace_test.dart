@@ -520,6 +520,46 @@ void main() {
     app.dispose();
   });
 
+  test('every terminal on a neutral or earth busbar is joined to every other', () {
+    final app = buildApp();
+    for (final def in app.defs.values.where((d) => d.id.startsWith('barra_de_'))) {
+      final joined = <String>{def.terminals.first.id};
+      var grew = true;
+      while (grew) {
+        grew = false;
+        for (final c in def.contacts.where((c) => c.closedIn.contains(def.defaultState))) {
+          if (joined.contains(c.a) != joined.contains(c.b)) {
+            joined.addAll([c.a, c.b]);
+            grew = true;
+          }
+        }
+      }
+      expect(joined, def.terminals.map((t) => t.id).toSet(), reason: def.id);
+    }
+    app.dispose();
+  });
+
+  testWidgets('a part covered in terminals moves when dragged by one of them, and a click on it still starts a wire', (tester) async {
+    final app = await pumpApp(tester);
+    app.addDevice('barra_de_neutro_n_minus_6t_a', world: const Offset(500, 400));
+    final bar = app.project.devices.last;
+    await tester.pump();
+    final x0 = bar.x;
+    final dot = find.byKey(ValueKey('terminal-${bar.tag}-N2'));
+    final drag = await tester.startGesture(tester.getCenter(dot), kind: PointerDeviceKind.mouse);
+    for (var i = 0; i < 6; i++) {
+      await drag.moveBy(const Offset(25, 0));
+      await tester.pump();
+    }
+    await drag.up();
+    await tester.pump();
+    expect(bar.x, greaterThan(x0 + 100), reason: 'dragged by its N2 terminal');
+    expect(app.pending, isNull, reason: 'a drag is not a click');
+    await tester.tap(find.byKey(ValueKey('terminal-${bar.tag}-N3')));
+    await tester.pump();
+    expect(app.pending, TerminalRef(bar.id, 'N3'));
+  });
+
   test('a DOL starter still runs with its overload relay plugged straight onto the contactor', () {
     final app = buildApp()..applyTemplate(kTemplates.firstWhere((t) => t.id == 'dol'));
     final km = byTag(app, 'KM1'), tor = byTag(app, 'F1');
