@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'project.dart';
 
 /// Definition of a device type from `assets/devices/index.json`. Free of Flutter imports so the solver can be tested alone.
@@ -95,7 +98,19 @@ class DeviceDef {
     required this.isBackLayer,
     required this.license,
     required this.source,
+    this.isCustom = false,
+    this.customImage,
+    this.json = const {},
   });
+
+  /// Made in the device maker, by this user or someone who shared it, rather than shipped with the app.
+  final bool isCustom;
+
+  /// A custom device's own picture (PNG or JPEG bytes), or null to draw it as a labelled box.
+  final Uint8List? customImage;
+
+  /// The definition as read, so a custom device can be saved and shared again unchanged.
+  final Map<String, dynamic> json;
 
   final String id;
   final String name;
@@ -192,6 +207,9 @@ class DeviceDef {
         isBackLayer: isBackLayer,
         license: license,
         source: source,
+        isCustom: isCustom,
+        customImage: customImage,
+        json: json,
       );
 
   bool get isDinRail => group == 'Rel DIN';
@@ -318,6 +336,9 @@ class DeviceDef {
       isBackLayer: json['layer'] == 'back' || (json['behavior'] as Map<String, dynamic>)['kind'] == 'structural',
       license: json['license'] as String?,
       source: json['source'] as String?,
+      isCustom: json['art'] == 'custom',
+      customImage: json['image'] is String && (json['image'] as String).isNotEmpty ? base64Decode(json['image'] as String) : null,
+      json: json['art'] == 'custom' ? json : const {},
     );
   }
 }

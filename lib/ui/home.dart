@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'device_maker.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -222,6 +223,12 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: () => showBuildRelay(context),
               icon: const Icon(Icons.electrical_services_outlined, size: 17),
               label: const Text(kRelayEditorName),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('home-device'),
+              onPressed: () => showBuildDevice(context, app),
+              icon: const Icon(Icons.memory, size: 17),
+              label: const Text(kDeviceEditorName),
             ),
           ],
         ),

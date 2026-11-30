@@ -100,3 +100,26 @@ Future<(String, String)?> pickRelayFile() async {
 
 Future<bool> saveRelayFile(String name, String text) =>
     saveBytes(baseName: name, extension: 'bwrelay', label: 'Diagram BuildRelay', mimeType: 'application/json', bytes: Uint8List.fromList(utf8.encode(text)));
+
+const _imageTypes = [XTypeGroup(label: 'Gambar', extensions: ['png', 'jpg', 'jpeg', 'webp'])];
+
+/// A picture for a custom device, or null if cancelled.
+Future<Uint8List?> pickImageBytes() async {
+  final file = await openFile(acceptedTypeGroups: _imageTypes);
+  if (file == null) return null;
+  if (await file.length() > _maxBytes) throw const FormatException('Gambar terlalu besar (maksimal 16 MB).');
+  return file.readAsBytes();
+}
+
+const _deviceTypes = [XTypeGroup(label: 'Device BuildWire', extensions: ['bwdevice'])];
+
+/// A shared `.bwdevice` file's text, or null if cancelled.
+Future<String?> pickDeviceText() async {
+  final file = await openFile(acceptedTypeGroups: _deviceTypes);
+  if (file == null) return null;
+  if (await file.length() > _maxBytes) throw const FormatException('File terlalu besar (maksimal 16 MB).');
+  return utf8.decode(await file.readAsBytes());
+}
+
+Future<bool> saveDeviceText(String name, String text) =>
+    saveBytes(baseName: name, extension: 'bwdevice', label: 'Device BuildWire', mimeType: 'application/json', bytes: Uint8List.fromList(utf8.encode(text)));

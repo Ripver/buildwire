@@ -14,6 +14,7 @@ import '../model/project.dart';
 import '../sim/ladder.dart';
 import '../sim/plc.dart';
 import '../sim/solver.dart';
+import 'device_art.dart';
 import 'templates_dialog.dart';
 import 'theme.dart';
 
@@ -329,7 +330,9 @@ class _DeviceViewState extends State<_DeviceView> {
                   app.stateOf(device) == 'exploded',
                   def.batterySlots != null
                       ? _batteryHolder(app, device, def, width, height)
-                      : def.isRaster
+                      : def.isCustom
+                          ? _customArt(app, device, def, width, height)
+                          : def.isRaster
                           ? Image.asset(_artFor(app, device, def), fit: BoxFit.fill, width: width, height: height, gaplessPlayback: true)
                           : SvgPicture.asset(def.assetFor(app.pictureStateOf(device)), fit: BoxFit.fill, width: width, height: height),
                 ),
@@ -372,6 +375,22 @@ class _DeviceViewState extends State<_DeviceView> {
                   ),
                 ),
               ),
+      ],
+    );
+  }
+
+  /// A custom device: its picture for the state its program shows, and its screen when it has one.
+  static Widget _customArt(AppState app, PlacedDevice device, DeviceDef def, double width, double height) {
+    final art = DeviceArt(def: def, state: app.pictureStateOf(device), width: width, height: height);
+    final screen = def.behavior['screen'] as Map<String, dynamic>?;
+    if (screen == null) return art;
+    final text = app.running ? (app.screensOf(device)[1] ?? '') : '';
+    double f(String k) => (screen[k] as num).toDouble();
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        art,
+        Positioned(left: f('x') * width, top: f('y') * height, width: f('w') * width, height: f('h') * height, child: DeviceScreen(text: text)),
       ],
     );
   }

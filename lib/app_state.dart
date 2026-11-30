@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'ai/ai_agent.dart';
 import 'ai/ai_settings.dart';
 import 'ai/swarm.dart';
+import 'model/custom_device.dart';
 import 'model/device_def.dart';
 import 'model/project.dart';
 import 'sim/ladder.dart';
@@ -49,6 +50,7 @@ class AppState extends ChangeNotifier {
   }
 
   static const _projectKey = 'td-project';
+  static const _customKey = 'bw-custom-devices';
   static const _themeKey = 'td-dark';
   static const _soundKey = 'td-sound';
   static const _guideKey = 'bw-guide-hidden';
@@ -442,9 +444,122 @@ class AppState extends ChangeNotifier {
 
   double timeOf(PlacedDevice device) => device.timeSeconds ?? defOf(device).defaultTime;
 
+  // ----- Custom devices
+
+  /// The devices this user made or received, keyed by device type id. They show in the library for every project.
+  final Map<String, Map<String, dynamic>> customLibrary = {};
+
+  /// Every custom device the library offers, newest last.
+  List<DeviceDef> get customDefs => [for (final id in customLibrary.keys) if (defs[id] != null) defs[id]!];
+
+  /// The maker's view of a custom device, to edit.
+  CustomDeviceSpec? specOf(String id) {
+    final json = customLibrary[id] ?? project.customDevices[id];
+    return json == null ? null : CustomDeviceSpec.fromJson(json);
+  }
+
+  void _loadCustomLibrary() {
+    final saved = _prefs?.getString(_customKey);
+    if (saved == null) return;
+    try {
+      final map = jsonDecode(saved) as Map<String, dynamic>;
+      for (final entry in map.entries) {
+        final json = Map<String, dynamic>.of(entry.value as Map<String, dynamic>);
+        _registerCustom(json);
+        customLibrary[entry.key] = json;
+      }
+    } on Object {
+      // A damaged library is skipped rather than stopping the app from starting.
+    }
+  }
+
+  void _saveCustomLibrary() => _prefs?.setString(_customKey, jsonEncode(customLibrary));
+
+  void _registerCustom(Map<String, dynamic> json) {
+    final id = json['id'] as String;
+    defs[id] = DeviceDef.fromJson(json);
+    _scaledDefs.removeWhere((key, _) => key.startsWith('$id@'));
+  }
+
+  /// A project opened from a file brings its custom devices: they are registered, and added to the library when
+  /// this user did not have them yet. The project's own copy is what it uses.
+  Project _adopt(Project incoming) {
+    var added = false;
+    for (final entry in incoming.customDevices.entries) {
+      try {
+        _registerCustom(entry.value);
+      } on Object {
+        continue;
+      }
+      if (!customLibrary.containsKey(entry.key)) {
+        customLibrary[entry.key] = entry.value;
+        added = true;
+      }
+    }
+    if (added) _saveCustomLibrary();
+    return incoming;
+  }
+
+  /// The project as saved: each custom device it places travels with it.
+  Map<String, dynamic> _projectJson() {
+    for (final device in project.devices) {
+      final def = defs[device.defId];
+      if (def != null && def.isCustom) project.customDevices[def.id] = def.json;
+    }
+    return project.toJson();
+  }
+
+  /// Saves a device from the maker. Placed copies change with it; wires to terminals it no longer has are removed.
+  void saveCustomDevice(CustomDeviceSpec spec) {
+    if (running) stopSimulation();
+    _snapshot();
+    final json = spec.toJson();
+    customLibrary[spec.id] = json;
+    _registerCustom(json);
+    if (project.devices.any((d) => d.defId == spec.id)) project.customDevices[spec.id] = json;
+    final ids = {for (final t in spec.terminals) t.id};
+    final placed = {for (final d in project.devices) if (d.defId == spec.id) d.id};
+    project.wires.removeWhere((w) => (placed.contains(w.a.deviceId) && !ids.contains(w.a.terminal)) || (placed.contains(w.b.deviceId) && !ids.contains(w.b.terminal)));
+    _saveCustomLibrary();
+    _commit('Device ${json['name']} disimpan.');
+  }
+
+  /// Removes a device from the library. A project that places it keeps its own copy until those parts are deleted.
+  void deleteCustomDevice(String id) {
+    final name = defs[id]?.name ?? id;
+    customLibrary.remove(id);
+    if (!project.devices.any((d) => d.defId == id)) {
+      defs.remove(id);
+      project.customDevices.remove(id);
+    }
+    _saveCustomLibrary();
+    _commit('Device $name dihapus dari library.');
+  }
+
+  /// A device definition in the shareable `.bwdevice` format.
+  String exportCustomDevice(String id) => const JsonEncoder.withIndent('  ').convert(customLibrary[id] ?? project.customDevices[id]);
+
+  /// Adds a shared `.bwdevice` to the library. Returns an error message, or null.
+  String? importCustomDevice(String text) {
+    try {
+      final json = jsonDecode(text);
+      if (json is! Map<String, dynamic> || json['art'] != 'custom' || json['id'] is! String || !(json['id'] as String).startsWith('custom_')) {
+        return 'File ini bukan device BuildWire.';
+      }
+      _registerCustom(json);
+      customLibrary[json['id'] as String] = json;
+      _saveCustomLibrary();
+      _commit('Device ${json['name']} ditambahkan ke library.');
+      return null;
+    } on Object {
+      return 'File device ini rusak atau tidak bisa dibaca.';
+    }
+  }
+
   // ----- Persistence
 
   void _restore() {
+    _loadCustomLibrary();
     dark = _prefs?.getBool(_themeKey) ?? false;
     soundOn = _prefs?.getBool(_soundKey) ?? true;
     guideHidden = _prefs?.getBool(_guideKey) ?? false;
@@ -452,14 +567,14 @@ class AppState extends ChangeNotifier {
     final saved = _prefs?.getString(_projectKey);
     if (saved == null) return;
     try {
-      project = _validated(Project.fromJson(jsonDecode(saved) as Map<String, dynamic>));
+      project = _validated(_adopt(Project.fromJson(jsonDecode(saved) as Map<String, dynamic>)));
     } on FormatException {
       project = Project();
     }
   }
 
   void _autosave() {
-    _prefs?.setString(_projectKey, jsonEncode(project.toJson()));
+    _prefs?.setString(_projectKey, jsonEncode(_projectJson()));
   }
 
   /// Drops anything that refers to a device type or terminal this version doesn't have.
@@ -476,14 +591,14 @@ class AppState extends ChangeNotifier {
     return input;
   }
 
-  String exportJson() => const JsonEncoder.withIndent('  ').convert(project.toJson());
+  String exportJson() => const JsonEncoder.withIndent('  ').convert(_projectJson());
 
   /// Returns an error message, or null on success.
   String? importJson(String text) {
     try {
       final decoded = jsonDecode(text);
       if (decoded is! Map<String, dynamic>) throw const FormatException('bukan-proyek');
-      final loaded = _validated(Project.fromJson(decoded));
+      final loaded = _validated(_adopt(Project.fromJson(decoded)));
       if (running) stopSimulation();
       _snapshot();
       project = loaded;
@@ -529,7 +644,7 @@ class AppState extends ChangeNotifier {
   // ----- Undo
 
   void _snapshot() {
-    _undo.add(jsonEncode(project.toJson()));
+    _undo.add(jsonEncode(_projectJson()));
     if (_undo.length > 100) _undo.removeAt(0);
     _redo.clear();
   }
@@ -542,20 +657,20 @@ class AppState extends ChangeNotifier {
 
   void undo() {
     if (!canUndo) return;
-    _redo.add(jsonEncode(project.toJson()));
+    _redo.add(jsonEncode(_projectJson()));
     _load(_undo.removeLast());
     _commit('Perubahan dibatalkan.');
   }
 
   void redo() {
     if (!canRedo) return;
-    _undo.add(jsonEncode(project.toJson()));
+    _undo.add(jsonEncode(_projectJson()));
     _load(_redo.removeLast());
     _commit('Perubahan diulang.');
   }
 
   void _load(String snapshot) {
-    project = Project.fromJson(jsonDecode(snapshot) as Map<String, dynamic>);
+    project = _adopt(Project.fromJson(jsonDecode(snapshot) as Map<String, dynamic>));
     _clearSelection();
   }
 
@@ -674,7 +789,7 @@ class AppState extends ChangeNotifier {
         ..add(deviceId);
     }
     selectedWire = null;
-    _dragBefore = jsonEncode(project.toJson());
+    _dragBefore = jsonEncode(_projectJson());
     _carried = {};
     for (final carrier in project.devices) {
       if (!selectedDevices.contains(carrier.id) || !defOf(carrier).isBackLayer) continue;
@@ -1081,7 +1196,7 @@ class AppState extends ChangeNotifier {
     _dragBefore = null;
     _linkSeatedOverloads();
     _linkMountedAux();
-    if (before == null || before == jsonEncode(project.toJson())) return;
+    if (before == null || before == jsonEncode(_projectJson())) return;
     _undo.add(before);
     if (_undo.length > 100) _undo.removeAt(0);
     _redo.clear();
@@ -1582,7 +1697,7 @@ class AppState extends ChangeNotifier {
   int _wireSegment = 0;
 
   void beginWireDrag(Wire wire, int segment) {
-    _dragBefore = jsonEncode(project.toJson());
+    _dragBefore = jsonEncode(_projectJson());
     _wireBase = routeWorld(wire);
     _wireSegment = segment;
   }
@@ -2590,7 +2705,7 @@ class AppState extends ChangeNotifier {
   // ----- Control values
 
   void beginControlEdit() {
-    if (!running) _dragBefore = jsonEncode(project.toJson());
+    if (!running) _dragBefore = jsonEncode(_projectJson());
   }
 
   void setControl(PlacedDevice device, String key, double value) {

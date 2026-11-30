@@ -107,11 +107,17 @@ class Wire {
 }
 
 class Project {
-  Project({this.name = 'Proyek baru', List<PlacedDevice>? devices, List<Wire>? wires})
+  Project({this.name = 'Proyek baru', List<PlacedDevice>? devices, List<Wire>? wires, Map<String, Map<String, dynamic>>? customDevices})
       : devices = devices ?? [],
-        wires = wires ?? [];
+        wires = wires ?? [],
+        customDevices = customDevices ?? {};
 
-  static const int schemaVersion = 2;
+  /// Version 3 adds devices made in the device maker. A project without any is still written as version 2, so older
+  /// versions of the app open it.
+  static const int schemaVersion = 3;
+
+  /// Definitions of the custom devices this project may use, keyed by device type id. Only the ones placed are saved.
+  final Map<String, Map<String, dynamic>> customDevices;
 
   String name;
   final List<PlacedDevice> devices;
@@ -130,13 +136,18 @@ class Project {
     return highest + 1;
   }
 
-  Map<String, dynamic> toJson() => {
-        'app': 'BuildWire',
-        'schemaVersion': schemaVersion,
-        'name': name,
-        'devices': [for (final device in devices) device.toJson()],
-        'wires': [for (final wire in wires) wire.toJson()],
-      };
+  Map<String, dynamic> toJson() {
+    final used = {for (final device in devices) device.defId};
+    final custom = {for (final e in customDevices.entries) if (used.contains(e.key)) e.key: e.value};
+    return {
+      'app': 'BuildWire',
+      'schemaVersion': custom.isEmpty ? 2 : schemaVersion,
+      'name': name,
+      'devices': [for (final device in devices) device.toJson()],
+      'wires': [for (final wire in wires) wire.toJson()],
+      if (custom.isNotEmpty) 'customDevices': custom,
+    };
+  }
 
   /// Throws [FormatException] for files that are not a readable project.
   factory Project.fromJson(Map<String, dynamic> json) {
@@ -148,6 +159,9 @@ class Project {
         name: json['name'] as String? ?? 'Proyek',
         devices: [for (final device in json['devices'] as List<dynamic>) PlacedDevice.fromJson(device as Map<String, dynamic>)],
         wires: [for (final wire in json['wires'] as List<dynamic>) Wire.fromJson(wire as Map<String, dynamic>)],
+        customDevices: {
+          for (final e in (json['customDevices'] as Map<String, dynamic>? ?? const {}).entries) e.key: Map<String, dynamic>.of(e.value as Map<String, dynamic>),
+        },
       );
     } on TypeError {
       throw const FormatException('rusak');

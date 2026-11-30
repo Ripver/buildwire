@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 
 import '../app_state.dart';
+import '../file_io.dart';
+import '../model/custom_device.dart';
 import '../model/device_def.dart';
 import '../model/project.dart';
 import '../sim/solver.dart';
 import 'canvas_view.dart';
+import 'device_art.dart';
+import 'device_maker.dart';
 import 'hmi_editor.dart';
 import 'plc_editor.dart';
 import 'theme.dart';
@@ -154,6 +157,18 @@ class LiveInspector extends StatelessWidget {
         if (app.damageOf(device) > 0 && base != 'exploded') info('Kerusakan', '${(app.damageOf(device) * 100).toStringAsFixed(0)} % menuju meledak'),
         for (final warning in warnings)
           Padding(padding: const EdgeInsets.only(top: 4), child: Text(kWarningText[warning.code]!, style: uiText(13, tokens.warning, weight: 500, height: 1.35))),
+        if (def.isProgrammed) ...[
+          for (final screen in app.screensOf(device).entries) info('Layar ${screen.key}', screen.value),
+          if (app.scriptErrorOf(device) != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'Program berhenti. ${app.scriptErrorOf(device)}',
+                key: const ValueKey('script-error'),
+                style: uiText(13, tokens.error, weight: 500, height: 1.35),
+              ),
+            ),
+        ],
         if (live.isNotEmpty) ...[
           const SizedBox(height: 14),
           const SectionLabel('Kontrol langsung'),
@@ -344,6 +359,19 @@ class _LibraryPanelState extends State<LibraryPanel> {
     return _itemKeys[id] == null ? null : _rectOf(_itemKeys[id]!);
   }
 
+  Future<void> _importDevice(BuildContext context) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      final text = await pickDeviceText();
+      if (text == null) return;
+      final error = widget.app.importCustomDevice(text);
+      if (error != null) messenger?.showSnackBar(SnackBar(content: Text(error)));
+      setState(() => _open.add('device/${CustomDeviceSpec.group}'));
+    } on FormatException catch (e) {
+      messenger?.showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
@@ -360,10 +388,11 @@ class _LibraryPanelState extends State<LibraryPanel> {
     final order = _symbols
         ? (groups.keys.toList()..sort())
         : [
+            if (groups.containsKey(CustomDeviceSpec.group)) CustomDeviceSpec.group,
             for (final name in kGroupOrder)
               if (groups.containsKey(name)) name,
             for (final name in groups.keys.toList()..sort())
-              if (!kGroupOrder.contains(name)) name,
+              if (!kGroupOrder.contains(name) && name != CustomDeviceSpec.group) name,
           ];
     for (final list in groups.values) {
       list.sort((a, b) => naturalCompare(a.name, b.name));
@@ -409,6 +438,36 @@ class _LibraryPanelState extends State<LibraryPanel> {
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
               child: Text('Simbol untuk gambar skematik. Tidak ikut simulasi.', style: uiText(12, tokens.textMuted, height: 1.35)),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('library-make-device'),
+                      onPressed: app.running
+                          ? null
+                          : () async {
+                              await showDeviceMaker(context, app);
+                              // The new device is in view right away.
+                              if (mounted && app.customLibrary.isNotEmpty) setState(() => _open.add('device/${CustomDeviceSpec.group}'));
+                            },
+                      icon: const Icon(Icons.add, size: 16),
+                      label: const Text('Buat device'),
+                      style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton(
+                    key: const ValueKey('library-import-device'),
+                    tooltip: 'Impor device (.bwdevice)',
+                    onPressed: app.running ? null : () => _importDevice(context),
+                    icon: Icon(Icons.file_open_outlined, size: 18, color: tokens.textMuted),
+                  ),
+                ],
+              ),
             ),
           Expanded(
             child: order.isEmpty
@@ -566,13 +625,7 @@ class _LibraryItemState extends State<_LibraryItem> {
             opacity: enabled ? 1 : 0.5,
             child: Column(
               children: [
-                Expanded(child: def.isRaster
-                    ? Image.asset(
-                        def.previewAsset!,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, _, _) => Image.asset(def.assetFor(def.defaultState), fit: BoxFit.contain),
-                      )
-                    : SvgPicture.asset(def.assetFor(def.defaultState), fit: BoxFit.contain)),
+                Expanded(child: DeviceArt(def: def, state: def.defaultState, fit: BoxFit.contain, preview: true)),
                 const SizedBox(height: 5),
                 SizedBox(
                   height: 30,
@@ -586,6 +639,25 @@ class _LibraryItemState extends State<_LibraryItem> {
     );
     if (!enabled) return row;
     final scale = widget.app.zoom;
+    final item = !def.isCustom
+        ? row
+        : Stack(
+            children: [
+              row,
+              if (_hover)
+                Positioned(
+                  right: 2,
+                  top: 2,
+                  child: IconButton(
+                    key: ValueKey('library-edit-${def.id}'),
+                    tooltip: 'Ubah device',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => showDeviceMaker(context, widget.app, id: def.id),
+                    icon: Icon(Icons.edit_outlined, size: 16, color: tokens.accent),
+                  ),
+                ),
+            ],
+          );
     return Draggable<String>(
       data: def.id,
       dragAnchorStrategy: pointerDragAnchorStrategy,
@@ -593,12 +665,10 @@ class _LibraryItemState extends State<_LibraryItem> {
         opacity: 0.85,
         child: FractionalTranslation(
           translation: const Offset(-0.5, -0.5),
-          child: SizedBox(width: def.width * scale, height: def.height * scale, child: def.isRaster
-              ? Image.asset(def.assetFor(def.defaultState), fit: BoxFit.fill)
-              : SvgPicture.asset(def.assetFor(def.defaultState), fit: BoxFit.fill)),
+          child: SizedBox(width: def.width * scale, height: def.height * scale, child: DeviceArt(def: def, state: def.defaultState)),
         ),
       ),
-      child: row,
+      child: item,
     );
   }
 }
@@ -878,6 +948,17 @@ class _DevicePropertiesState extends State<_DeviceProperties> {
         if (def.kind == 'hmi') ...[
           const SizedBox(height: 14),
           FilledButton(key: const ValueKey('open-hmi-editor'), onPressed: () => showHmiEditor(context, app, widget.device), child: const Text('Atur layar HMI')),
+        ],
+        if (def.isCustom) ...[
+          const SizedBox(height: 14),
+          FilledButton.icon(
+            key: const ValueKey('open-device-maker'),
+            onPressed: () => showDeviceMaker(context, app, id: def.id),
+            icon: const Icon(Icons.edit_outlined, size: 16),
+            label: const Text('Ubah device ini'),
+          ),
+          const SizedBox(height: 6),
+          Text('Perubahan berlaku untuk semua ${def.name} di proyek ini.', style: uiText(12, tokens.textMuted, height: 1.35)),
         ],
         if (def.controls.isNotEmpty) ...[
           const SizedBox(height: 16),
