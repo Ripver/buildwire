@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 /// The version of this build. Keep it in step with `version:` in pubspec.yaml.
-const String kAppVersion = '1.4.0';
+const String kAppVersion = '1.4.1';
 
 /// Where releases are published.
 const String kReleasesApi = 'https://api.github.com/repos/Ripver/buildwire/releases/latest';
