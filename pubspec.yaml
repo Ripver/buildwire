@@ -21,6 +21,11 @@ dependencies:
   desktop_drop: ^0.8.4
   pasteboard: ^0.6.0
   image: ^4.13.1
+  # The language device programs are written in.
+  sakti:
+    git:
+      url: https://github.com/Ripver/sakti.git
+      ref: main
 
 dev_dependencies:
   flutter_test:

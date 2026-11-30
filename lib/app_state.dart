@@ -13,6 +13,7 @@ import 'model/device_def.dart';
 import 'model/project.dart';
 import 'sim/ladder.dart';
 import 'sim/plc.dart';
+import 'sim/scripted.dart';
 import 'sim/solver.dart';
 import 'sim/wire_router.dart';
 import 'sound.dart';
@@ -424,6 +425,12 @@ class AppState extends ChangeNotifier {
   }
 
   String stateOf(PlacedDevice device) => running ? (simStates[device.id] ?? defOf(device).defaultState) : defOf(device).defaultState;
+
+  /// The state whose picture a device shows: a programmed device may choose another with `gambar` (`image`).
+  String pictureStateOf(PlacedDevice device) {
+    final picture = running ? _scripts.frames[device.id]?.picture : null;
+    return picture != null && defOf(device).states.contains(picture) ? picture : stateOf(device);
+  }
 
   /// Seconds left on a running timer, or null if it isn't counting.
   double? timerRemaining(PlacedDevice device) {
@@ -1980,8 +1987,33 @@ class AppState extends ChangeNotifier {
 
   // ----- Simulation
 
-  SimResult _solve(Map<int, String> states) =>
-      _solver.solve(project, states, plc: PlcInputs(external: _plcExternal, memory: _plcMemory, now: _simSeconds, stopped: _plcStopped, wall: _now()));
+  SimResult _solve(Map<int, String> states) => _solver.solve(project, states,
+      plc: PlcInputs(external: _plcExternal, memory: _plcMemory, now: _simSeconds, stopped: _plcStopped, wall: _now()), scripts: _scripts.frames);
+
+  /// The Sakti programs of programmed devices while the simulation runs.
+  final ScriptRuntime _scripts = ScriptRuntime();
+
+  /// Programmed devices whose error has already been reported, so it is reported once.
+  final Set<int> _scriptErrorsShown = {};
+
+  /// What a programmed device's program shows on its screens, or empty.
+  Map<int, String> screensOf(PlacedDevice device) => _scripts.frames[device.id]?.screens ?? const {};
+
+  /// The error that stopped a programmed device's program, or null.
+  String? scriptErrorOf(PlacedDevice device) => _scripts.frames[device.id]?.error;
+
+  /// Reports what programs printed and the first error of each.
+  void _reportScripts() {
+    for (final (id, line) in _scripts.takePrinted()) {
+      _logEvent('${tagOf(id)}: $line');
+    }
+    for (final entry in _scripts.frames.entries) {
+      final error = entry.value.error;
+      if (error == null || !_scriptErrorsShown.add(entry.key)) continue;
+      _logEvent('Program ${tagOf(entry.key)} berhenti: $error');
+      _setStatus('Program ${tagOf(entry.key)} berhenti. $error', StatusKind.error);
+    }
+  }
 
   /// The simulation clock in seconds, which fast-forwarding skews.
   double get _simSeconds => _now().millisecondsSinceEpoch / 1000;
@@ -2003,7 +2035,15 @@ class AppState extends ChangeNotifier {
     events.clear();
     _elapsed = 0;
     _logEvent('Simulasi dimulai.');
+    _scripts.start(project, defs);
+    _scriptErrorsShown.clear();
     _apply(_solve(simStates), silent: true);
+    if (!_scripts.isEmpty) {
+      // Programs read the first solution, then decide, so a device that starts closed or powered is so at once.
+      _scripts.step(simResult, 0);
+      _apply(_solve(simStates), silent: true);
+      _reportScripts();
+    }
     _ticker = Timer.periodic(const Duration(milliseconds: 100), (_) => advance(0.1));
     notifyListeners();
   }
@@ -2012,6 +2052,7 @@ class AppState extends ChangeNotifier {
     running = false;
     _ticker?.cancel();
     _ticker = null;
+    _scripts.stop();
     _timerStarted.clear();
     simStates = {};
     simResult = null;
@@ -2061,6 +2102,10 @@ class AppState extends ChangeNotifier {
       _clockMinute = minute;
       if (project.devices.any((d) => defOf(d).kind == 'plc' && ladderOf(d).clocks.isNotEmpty)) changed = true;
     }
+    if (!_scripts.isEmpty) {
+      _scripts.step(simResult, seconds);
+      changed = true;
+    }
     final tripped = _heatProtection(seconds, next);
     final blast = _wear(seconds, next);
     if (changed || tripped != null || blast != null) _apply(_solve(next));
@@ -2069,6 +2114,7 @@ class AppState extends ChangeNotifier {
       _setStatus('${tripped.tag} trip karena beban lebih. Kurangi beban, matikan, lalu nyalakan lagi.', StatusKind.error);
     }
     if (blast != null) _explode(blast.$1, blast.$2);
+    if (!_scripts.isEmpty) _reportScripts();
     _sampleTrend();
     // Rising damage only refreshes the inspector twice a second; the smoke itself is drawn on the animation layer.
     final damageTick = _damage.isNotEmpty && (_elapsed * 2).floor() != ((_elapsed - seconds) * 2).floor();
@@ -2566,6 +2612,7 @@ class AppState extends ChangeNotifier {
 
   void clickDevice(PlacedDevice device) {
     final def = defOf(device);
+    if (def.isProgrammed) return _operateProgram(device, (id) => _scripts.click(id, simResult));
     if (running && !wrecked && def.isTimer && def.timerPanel == null) return _stepDialTimer(device);
     if (!running || wrecked || !def.isClickable) return;
     final map = def.operate!['map'] as Map<String, dynamic>;
@@ -2575,6 +2622,17 @@ class AppState extends ChangeNotifier {
 
   void pressDevice(PlacedDevice device, bool pressed) {
     final def = defOf(device);
+    if (def.isProgrammed) {
+      // Letting go after a press is also a click.
+      return _operateProgram(device, (id) {
+        if (pressed) {
+          _scripts.press(id, simResult);
+        } else {
+          _scripts.release(id, simResult);
+          _scripts.click(id, simResult);
+        }
+      });
+    }
     if (!running || wrecked || !def.isHold) return;
     final operate = def.operate!;
     // Starter devices name both states; imported ones give a map from the resting state to the held one.
@@ -2584,6 +2642,15 @@ class AppState extends ChangeNotifier {
             ? (operate['map'] as Map<String, dynamic>)[def.defaultState] as String
             : def.defaultState;
     _setDeviceState(device, next);
+  }
+
+  void _operateProgram(PlacedDevice device, void Function(int id) event) {
+    if (!running || wrecked) return;
+    final before = simStates[device.id];
+    event(device.id);
+    _apply(_solve(simStates), operated: device.id, operatedFrom: before);
+    _reportScripts();
+    notifyListeners();
   }
 
   void _setDeviceState(PlacedDevice device, String next) {

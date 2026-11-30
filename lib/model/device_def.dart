@@ -133,6 +133,9 @@ class DeviceDef {
   double get defaultTime => (behavior['default_time_s'] as num?)?.toDouble() ?? 3;
   bool get isTimer => kind == 'timer_on' || kind == 'timer_off';
 
+  /// Driven by a Sakti program (behavior['script'], or the placed device's own `script`).
+  bool get isProgrammed => kind == 'script';
+
   /// A branch point on a wire, not a part: hidden from the library, the bill of materials and routing obstacles.
   bool get isJunction => kind == 'junction';
 

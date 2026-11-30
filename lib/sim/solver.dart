@@ -1,3 +1,4 @@
+import 'script_frame.dart';
 import 'dart:math' as math;
 
 import '../model/device_def.dart';
@@ -92,7 +93,15 @@ class SimResult {
     this.channels = const {},
     this.stress = const {},
     this.trippedDeviceId,
+    this.poleAmps = const {},
+    this.probe,
   });
+
+  /// Current through each closed contact (or program-made connection) of each device, keyed by device id then pole.
+  final Map<int, Map<String, double>> poleAmps;
+
+  /// The voltage between two terminals of a device in this solution, for device programs to read.
+  final Reading Function(int device, String a, String b)? probe;
 
   /// Devices running past their rating right now, keyed by device id.
   final Map<int, Stress> stress;
@@ -164,41 +173,41 @@ class Solver {
         for (final device in project.devices) device.id: defs[device.defId]!.defaultState,
       };
 
-  SimResult solve(Project project, Map<int, String> input, {PlcInputs plc = const PlcInputs()}) {
+  SimResult solve(Project project, Map<int, String> input, {PlcInputs plc = const PlcInputs(), Map<int, ScriptFrame> scripts = const {}}) {
     final states = Map<int, String>.of(input);
     final seen = <String>{};
     var fault = SimFault.none;
     int? tripped;
 
     for (var iteration = 0; iteration < _maxIterations; iteration++) {
-      var nets = _Nets.build(project, defs, states);
+      var nets = _Nets.build(project, defs, states, scripts);
       if (nets.hasShort) {
-        final breaker = _findBreakerToTrip(project, states);
-        if (breaker == null) return _finish(project, states, nets, SimFault.shortCircuitUnprotected, null, plc);
+        final breaker = _findBreakerToTrip(project, states, scripts);
+        if (breaker == null) return _finish(project, states, nets, SimFault.shortCircuitUnprotected, null, plc, scripts);
         states[breaker] = 'tripped';
         tripped ??= breaker;
         fault = SimFault.shortCircuitTripped;
-        nets = _Nets.build(project, defs, states);
+        nets = _Nets.build(project, defs, states, scripts);
         if (nets.hasShort) continue;
       }
 
       var changed = false;
       for (final device in project.devices) {
         final def = defs[device.defId]!;
-        final next = def.isAuxBlock ? _auxState(project, device, states) : _nextState(device, def, states[device.id]!, nets, plc);
+        final next = def.isAuxBlock ? _auxState(project, device, states) : _nextState(device, def, states[device.id]!, nets, plc, scripts[device.id]);
         if (next != states[device.id]) {
           states[device.id] = next;
           changed = true;
         }
       }
-      if (!changed) return _finish(project, states, nets, fault, tripped, plc);
+      if (!changed) return _finish(project, states, nets, fault, tripped, plc, scripts);
 
       final signature = (states.entries.map((e) => '${e.key}=${e.value}').toList()..sort()).join(',');
       if (!seen.add(signature)) {
-        return _finish(project, states, _Nets.build(project, defs, states), SimFault.unstable, null, plc);
+        return _finish(project, states, _Nets.build(project, defs, states, scripts), SimFault.unstable, null, plc, scripts);
       }
     }
-    return _finish(project, states, _Nets.build(project, defs, states), SimFault.unstable, null, plc);
+    return _finish(project, states, _Nets.build(project, defs, states, scripts), SimFault.unstable, null, plc, scripts);
   }
 
   LadderProgram programOf(PlacedDevice device) => LadderProgram.of(device.data);
@@ -229,9 +238,12 @@ class Solver {
     return scanLadder(programOf(device), inputs: inputs, external: plc.external[device.id] ?? const {}, memory: memory, now: plc.now, clock: plc.wall == null ? null : plcClock(device, plc.wall!));
   }
 
-  String _nextState(PlacedDevice device, DeviceDef def, String state, _Nets nets, PlcInputs plc) {
+  String _nextState(PlacedDevice device, DeviceDef def, String state, _Nets nets, PlcInputs plc, ScriptFrame? frame) {
     if (state == kExploded) return state;
     switch (def.kind) {
+      case 'script':
+        // A programmed device's state is whatever its program decided for this step.
+        return frame?.state ?? state;
       case 'coil':
         return nets.ratedPowered(device.id, def.coil!) ? 'closed' : 'open';
       case 'timer_on':
@@ -269,12 +281,12 @@ class Solver {
   }
 
   /// Returns the first breaker that is on and whose opening clears the short. Upstream order follows placement.
-  int? _findBreakerToTrip(Project project, Map<int, String> states) {
+  int? _findBreakerToTrip(Project project, Map<int, String> states, Map<int, ScriptFrame> scripts) {
     for (final device in project.devices) {
       final def = defs[device.defId]!;
       if (!def.isProtective || states[device.id] != 'on') continue;
       final trial = Map<int, String>.of(states)..[device.id] = 'tripped';
-      if (!_Nets.build(project, defs, trial).hasShort) return device.id;
+      if (!_Nets.build(project, defs, trial, scripts).hasShort) return device.id;
     }
     return null;
   }
@@ -291,14 +303,14 @@ class Solver {
     return Reading.zero;
   }
 
-  SimResult _finish(Project project, Map<int, String> states, _Nets nets, SimFault fault, int? tripped, PlcInputs plc) {
+  SimResult _finish(Project project, Map<int, String> states, _Nets nets, SimFault fault, int? tripped, PlcInputs plc, Map<int, ScriptFrame> scripts) {
     final warnings = <SimWarning>[];
     final readings = <int, Reading>{};
     final channels = <int, Map<String, double>>{};
     final measures = <int, Measure>{};
     final timers = <int, Map<String, double>>{};
     final memory = <int, PlcMemory>{};
-    final flow = _Flow(project, defs, states, nets);
+    final flow = _Flow(project, defs, states, nets, scripts);
     final stress = <int, Stress>{};
     void strain(int id, Stress? next) {
       if (next == null) return;
@@ -407,6 +419,8 @@ class Solver {
       channels: channels,
       stress: stress,
       trippedDeviceId: tripped,
+      poleAmps: {for (final e in flow._poles.entries) e.key: Map.of(e.value)},
+      probe: nets.voltage,
     );
   }
 }
@@ -494,7 +508,7 @@ Iterable<(String, String)> seatedLinks(Project project) sync* {
 
 /// Adds load currents along paths back to the source.
 class _Flow {
-  _Flow(this.project, this.defs, this.states, this.nets) {
+  _Flow(this.project, this.defs, this.states, this.nets, Map<int, ScriptFrame> scripts) {
     for (final wire in project.wires) {
       _link(wire.a.key, wire.b.key, null, null, wire);
     }
@@ -515,6 +529,18 @@ class _Flow {
         }
       }
       def.outputs.forEach((terminal, _) => _sources.add('${device.id}:$terminal'));
+      final frame = scripts[device.id];
+      if (frame != null && state != kExploded) {
+        for (final (a, b) in frame.closed) {
+          _link('${device.id}:$a', '${device.id}:$b', device.id, '$a-$b', null);
+        }
+        for (final out in frame.outputs) {
+          if (out.volts == 0) continue;
+          for (final t in out.terminals) {
+            _sources.add('${device.id}:$t');
+          }
+        }
+      }
     }
   }
 
@@ -646,7 +672,37 @@ class _Nets {
   final Map<String, double> _phaseVolts = {};
   double _hertz = 50;
 
-  factory _Nets.build(Project project, Map<String, DeviceDef> defs, Map<int, String> states) {
+  /// The frequency of lines a device program puts out, which need not be the mains frequency.
+  final Map<String, double> _lineHertz = {};
+
+  /// A device program's output labels its nets. Its AC lines are named for the device ("L1~7"), so they never merge
+  /// with the mains phases: tying one to the mains is a short, as it would be.
+  void _addScriptOutput(int id, ScriptOutput out) {
+    final t = out.terminals;
+    if (out.volts == 0 || t.isEmpty) return;
+    void label(String terminal, String name) => _labels.putIfAbsent(_find('$id:$terminal'), () => {}).add(name);
+    if (out.hertz <= 0) {
+      final volts = out.volts.abs();
+      final positive = out.volts > 0 ? 0 : 1;
+      if (positive < t.length) label(t[positive], dcPlusLabel(volts));
+      if (1 - positive < t.length) label(t[1 - positive], 'DC-');
+      return;
+    }
+    final lines = t.length >= 3 ? 3 : 1;
+    // Three terminals carry line-to-line volts, scaled by the solver's 400/230 ratio so the reading comes back exact.
+    final phase = lines == 3 ? out.volts.abs() * 230 / 400 : out.volts.abs();
+    for (var i = 0; i < lines; i++) {
+      final name = 'L${i + 1}~$id';
+      label(t[i], name);
+      _phaseVolts[name] = phase;
+      _lineHertz[name] = out.hertz;
+    }
+    if (t.length > lines) label(t[lines], 'N');
+  }
+
+  double _hertzOf(String line) => _lineHertz[line] ?? _hertz;
+
+  factory _Nets.build(Project project, Map<String, DeviceDef> defs, Map<int, String> states, [Map<int, ScriptFrame> scripts = const {}]) {
     final nets = _Nets._();
     for (final wire in project.wires) {
       nets._union(wire.a.key, wire.b.key);
@@ -667,8 +723,20 @@ class _Nets {
           if (bits.contains(name)) nets._union('${device.id}:$a', '${device.id}:$b');
         }
       }
+      final frame = scripts[device.id];
+      if (frame != null && state != kExploded) {
+        for (final (a, b) in frame.closed) {
+          nets._union('${device.id}:$a', '${device.id}:$b');
+        }
+      }
     }
     for (final device in project.devices) {
+      final frame = scripts[device.id];
+      if (frame != null && states[device.id] != kExploded) {
+        for (final out in frame.outputs) {
+          nets._addScriptOutput(device.id, out);
+        }
+      }
       final def = defs[device.defId]!;
       if (def.kind == 'psu' && states[device.id] != 'on') continue;
       if (states[device.id] == kExploded) continue;
@@ -748,9 +816,9 @@ class _Nets {
     final lineA = a.startsWith('L');
     final lineB = b.startsWith('L');
     // Line voltage uses the nominal 400/230 ratio, so a standard supply reads exactly 400 V.
-    if (lineA && lineB) return Reading(((_phaseVolts[a] ?? 230) * 400 / 230).roundToDouble(), 'ac', _hertz);
-    if (lineA) return Reading(_phaseVolts[a] ?? 230, 'ac', _hertz);
-    if (lineB) return Reading(_phaseVolts[b] ?? 230, 'ac', _hertz);
+    if (lineA && lineB) return Reading(((_phaseVolts[a] ?? 230) * 400 / 230).roundToDouble(), 'ac', _hertzOf(a));
+    if (lineA) return Reading(_phaseVolts[a] ?? 230, 'ac', _hertzOf(a));
+    if (lineB) return Reading(_phaseVolts[b] ?? 230, 'ac', _hertzOf(b));
     return Reading.zero; // N to PE.
   }
 
@@ -760,7 +828,7 @@ class _Nets {
     if (label == null || label == 'short' || label == 'N' || label == 'PE') return Reading.zero;
     final dc = dcVoltsOf(label);
     if (dc != null) return dc == 0 ? Reading.zero : Reading(dc, 'dc', 0, dc);
-    return Reading(_phaseVolts[label] ?? 230, 'ac', _hertz);
+    return Reading(_phaseVolts[label] ?? 230, 'ac', _hertzOf(label));
   }
 
   /// Pulls in from a share of the rated voltage. Above rating it still works, and warns.
@@ -776,7 +844,8 @@ class _Nets {
 
   _MotorResult motorState(int id) {
     String root(String terminal) => _find('$id:$terminal');
-    final phases = [for (final t in const ['U1', 'V1', 'W1']) labelOf(id, t)];
+    // A drive's lines ("L1~7") turn a motor the same way as the mains phases they are named after.
+    final phases = [for (final t in const ['U1', 'V1', 'W1']) labelOf(id, t)?.split('~').first];
     final lines = {for (final p in phases) if (p != null && p.startsWith('L')) p};
     final star = root('U2') == root('V2') && root('V2') == root('W2');
     final deltaA = root('U1') == root('W2') && root('V1') == root('U2') && root('W1') == root('V2');
@@ -799,7 +868,8 @@ class _Nets {
     for (final device in project.devices) {
       for (final terminal in defs[device.defId]!.terminals) {
         final label = labelOf(device.id, terminal.id);
-        if (label != null) result['${device.id}:${terminal.id}'] = label;
+        // The screen colours a drive's lines like the mains phases they stand for.
+        if (label != null) result['${device.id}:${terminal.id}'] = label.split('~').first;
       }
     }
     return result;

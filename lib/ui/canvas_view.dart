@@ -303,7 +303,7 @@ class _DeviceViewState extends State<_DeviceView> {
     final width = def.width * app.zoom;
     final height = def.height * app.zoom;
     final selected = app.isSelected(device.id);
-    final operable = app.running && (def.isClickable || def.isHold);
+    final operable = app.running && (def.isClickable || def.isHold || def.isProgrammed);
 
     return Positioned(
       left: position.dx,
@@ -331,7 +331,7 @@ class _DeviceViewState extends State<_DeviceView> {
                       ? _batteryHolder(app, device, def, width, height)
                       : def.isRaster
                           ? Image.asset(_artFor(app, device, def), fit: BoxFit.fill, width: width, height: height, gaplessPlayback: true)
-                          : SvgPicture.asset(def.assetFor(app.stateOf(device)), fit: BoxFit.fill, width: width, height: height),
+                          : SvgPicture.asset(def.assetFor(app.pictureStateOf(device)), fit: BoxFit.fill, width: width, height: height),
                 ),
               ),
             ),
@@ -378,7 +378,7 @@ class _DeviceViewState extends State<_DeviceView> {
 
   /// The picture of a part: its own, or the combined one of a contactor with its matching block fitted.
   static String _artFor(AppState app, PlacedDevice device, DeviceDef def) {
-    final own = def.assetFor(app.stateOf(device));
+    final own = def.assetFor(app.pictureStateOf(device));
     final combined = app.assemblyArt(device);
     if (combined == null) return own;
     final art = app.defs[combined];
@@ -425,8 +425,8 @@ class _DeviceViewState extends State<_DeviceView> {
   Widget _gestures({required AppState app, required DeviceDef def, required Widget child}) {
     final device = widget.device;
     if (app.running) {
-      if (def.isHold) {
-        // Listener reacts on pointer down with no gesture-arena delay; the empty pan handler stops the canvas panning.
+      if (def.isHold || def.isProgrammed) {
+        // A programmed device hears the press, the release and the click. Listener reacts on pointer down with no gesture-arena delay; the empty pan handler stops the canvas panning.
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
           onPanUpdate: (_) {},

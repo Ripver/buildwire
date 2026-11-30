@@ -628,6 +628,15 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.6.0"
+  sakti:
+    dependency: "direct main"
+    description:
+      path: "."
+      ref: main
+      resolved-ref: "7ac4c4630df6fc85c313af84ba68d378aa57d413"
+      url: "https://github.com/Ripver/sakti.git"
+    source: git
+    version: "0.1.0"
   shared_preferences:
     dependency: "direct main"
     description:
