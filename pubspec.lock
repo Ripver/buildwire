@@ -633,7 +633,7 @@ packages:
     description:
       path: "."
       ref: main
-      resolved-ref: "7ac4c4630df6fc85c313af84ba68d378aa57d413"
+      resolved-ref: "28d3714bd8ca51ea532026894fe240304b6800a3"
       url: "https://github.com/Ripver/sakti.git"
     source: git
     version: "0.1.0"
