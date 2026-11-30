@@ -202,7 +202,7 @@ void main() {
     await tester.pumpAndSettle();
     final id = app.customLibrary.keys.single;
     for (final t in app.defs[id]!.terminals) {
-      for (final mm in [t.x * 18, t.y * 80]) {
+      for (final mm in [t.x * 17.5, t.y * 80]) {
         expect((mm / 2.5 - (mm / 2.5).round()).abs(), lessThan(0.02), reason: 'terminal ${t.id} sits on the grid');
       }
     }

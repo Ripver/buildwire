@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../app_state.dart';
 import '../file_io.dart';
 import '../model/custom_device.dart';
+import '../model/device_examples.dart';
 import '../model/device_def.dart';
 import 'device_art.dart';
 import 'theme.dart';
@@ -221,92 +222,6 @@ class _BuildDevicePageState extends State<BuildDevicePage> {
       );
 }
 
-/// Ready-made starting points: terminals, controls and a program that work together.
-class _Starter {
-  const _Starter(this.label, this.terminals, this.script, {this.controls = const [], this.screen = false, this.size = const (40, 60), this.designator = 'X'});
-
-  final String label;
-  final String designator;
-  final List<(String, double, double)> terminals;
-  final String script;
-  final List<CustomControl Function()> controls;
-  final bool screen;
-  final (double, double) size;
-}
-
-final _starters = <_Starter>[
-  _Starter('Saklar on/off', [('1', 0.5, 0.06), ('2', 0.5, 0.94)], '''# Klik untuk menyalakan dan mematikan.
-keadaan: mati, nyala
-
-saat diklik:
-    jadi mati jika nyala selain itu nyala
-
-sambung 1 ke 2 saat nyala
-gambar ikut keadaan
-'''),
-  _Starter('MCB 1 kutub', [('1', 0.5, 0.06), ('2', 0.5, 0.94)], '''# MCB: trip seketika saat hubung singkat, pelan saat beban lebih.
-keadaan: mati, nyala, trip
-tetap RATING = 10 A
-simpan panas = 0
-
-saat diklik:
-    jika nyala: jadi mati
-    selain itu:
-        jadi nyala
-        panas = 0
-
-sambung 1 ke 2 saat nyala
-
-I = arus 1-2
-jika I > 5 * RATING:
-    jadi trip
-panas = batasi(panas + ((I / RATING) ^ 2 - 1) * nilai(dt), 0, 100)
-jika panas > 30:
-    jadi trip
-
-gambar ikut keadaan
-''', size: (18, 80), designator: 'Q'),
-  _Starter('Relay koil 24 V DC', [('A1', 0.2, 0.06), ('A2', 0.8, 0.06), ('11', 0.2, 0.94), ('12', 0.5, 0.94), ('14', 0.8, 0.94)], '''# Koil narik di atas 70 % tegangan, lepas di bawah 40 %.
-keadaan: lepas, narik
-
-V = tegangan A1-A2
-jika V >= 16.8 V:
-    jadi narik
-atau jika V < 9.6 V:
-    jadi lepas
-
-sambung 11 ke 14 saat narik     # kontak NO
-sambung 11 ke 12 saat lepas     # kontak NC
-gambar ikut keadaan
-''', designator: 'K'),
-  _Starter('Timer tunda nyala', [('A1', 0.2, 0.06), ('A2', 0.8, 0.06), ('15', 0.3, 0.94), ('18', 0.7, 0.94)], '''# Mulai menghitung saat diberi tegangan; kontak 15-18 menutup setelah waktunya habis.
-keadaan: diam, menghitung, habis
-simpan berjalan = 0 s
-
-jika tegangan A1-A2 < 180 V:
-    jadi diam
-    berjalan = 0 s
-atau jika diam:
-    jadi menghitung
-
-jika menghitung:
-    berjalan += dt
-    jika berjalan >= slider "waktu" * 1 s:
-        jadi habis
-
-sambung 15 ke 18 saat habis
-tampil "{bulat(berjalan, 1)}" di layar 1
-''', controls: [_timeControl], screen: true, designator: 'KT'),
-  _Starter('Sumber DC atur', [('+', 0.3, 0.94), ('-', 0.7, 0.94)], '''# Tegangan keluar mengikuti slider.
-keadaan: nyala
-V = slider "tegangan" * 1 V
-keluarkan V di "+" "-"
-tampil "{bulat(V, 1)}" di layar 1
-''', controls: [_voltControl], screen: true, designator: 'G'),
-];
-
-CustomControl _timeControl() => CustomControl('waktu', 'Waktu', unit: 's', min: 0, max: 60, fallback: 5);
-CustomControl _voltControl() => CustomControl('tegangan', 'Tegangan', unit: 'V', min: 0, max: 48, fallback: 24);
 
 class DeviceMaker extends StatefulWidget {
   const DeviceMaker({super.key, required this.app, required this.spec, required this.isNew, this.generation = 0, this.onSaved, this.onDeleted, this.onNameChanged});
@@ -454,25 +369,29 @@ class DeviceMakerState extends State<DeviceMaker> with SingleTickerProviderState
     }
   }
 
-  void _applyStarter(_Starter starter) {
+  void _applyStarter(DeviceExample example) {
+    final made = example.toSpec(id: spec.id);
     setState(() {
       spec.terminals
         ..clear()
-        ..addAll([for (final (id, x, y) in starter.terminals) CustomTerminal(id, x, y)]);
+        ..addAll(made.terminals);
       spec.controls
         ..clear()
-        ..addAll([for (final make in starter.controls) make()]);
-      spec.screen = starter.screen;
-      // The tag letter follows the example unless the user already chose one.
-      if (_designator.text.trim().isEmpty || _designator.text.trim() == 'X') _designator.text = starter.designator;
+        ..addAll(made.controls);
+      spec.screen = example.screen;
+      // The name and tag letter follow the example unless the user already chose their own.
+      if (_name.text.trim().isEmpty || _name.text.trim() == 'Device baru') _name.text = example.label;
+      if (_designator.text.trim().isEmpty || _designator.text.trim() == 'X') _designator.text = example.designator;
       if (spec.image == null) {
-        spec.widthMm = starter.size.$1;
-        spec.heightMm = starter.size.$2;
+        spec.widthMm = example.size.$1;
+        spec.heightMm = example.size.$2;
         _width.text = _fmt(spec.widthMm);
         _height.text = _fmt(spec.heightMm);
       }
-      _code.text = starter.script;
+      _code.text = example.script;
       _selected = null;
+      _fieldGeneration++;
+      _message = example.note.isEmpty ? null : example.note;
     });
   }
 
@@ -601,11 +520,11 @@ class DeviceMakerState extends State<DeviceMaker> with SingleTickerProviderState
               ),
             ),
             const Spacer(),
-            PopupMenuButton<_Starter>(
+            PopupMenuButton<DeviceExample>(
               key: const ValueKey('maker-starters'),
               tooltip: 'Ganti terminal, kontrol dan program dengan contoh siap pakai',
               onSelected: _applyStarter,
-              itemBuilder: (_) => [for (final s in _starters) PopupMenuItem(value: s, child: Text(s.label))],
+              itemBuilder: (_) => [for (final e in kDeviceExamples) PopupMenuItem(value: e, child: Text(e.label))],
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                 child: Row(children: [
