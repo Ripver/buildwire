@@ -8,10 +8,13 @@ import '../model/device_def.dart';
 /// A device's picture in a state: shipped art from the assets, a custom device's own picture, or for a custom device
 /// without one, a drawn box with its name and terminals.
 class DeviceArt extends StatelessWidget {
-  const DeviceArt({super.key, required this.def, required this.state, this.fit = BoxFit.fill, this.width, this.height, this.preview = false, this.ohms});
+  const DeviceArt({super.key, required this.def, required this.state, this.fit = BoxFit.fill, this.width, this.height, this.preview = false, this.ohms, this.values});
 
   /// A drawn resistor's value; its catalogue value when null.
   final double? ohms;
+
+  /// A drawn part's settings by control key (a capacitor's µF and volts), or null for its catalogue values.
+  final Map<String, double>? values;
 
   final DeviceDef def;
   final String state;
@@ -24,8 +27,14 @@ class DeviceArt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (def.behavior['drawn'] == 'resistor') {
-      final art = CustomPaint(painter: ResistorPainter(ohms ?? def.resistance, hot: state == 'on'));
+    final drawn = def.behavior['drawn'];
+    if (drawn != null) {
+      final painter = switch (drawn) {
+        'capacitor' => CapacitorPainter(values?['capacitance_uf'] ?? def.farads * 1e6, values?['voltage_rating'] ?? def.volts, charged: state == 'charged'),
+        'inductor' => InductorPainter(values?['inductance_mh'] ?? def.henries * 1e3, active: state == 'on'),
+        _ => ResistorPainter(ohms ?? def.resistance, hot: state == 'on'),
+      };
+      final art = CustomPaint(painter: painter);
       if (fit == BoxFit.contain) return AspectRatio(aspectRatio: def.width / def.height, child: art);
       return SizedBox(width: width, height: height, child: art);
     }
@@ -213,3 +222,91 @@ String formatOhms(double ohms) {
 
 /// 6.60 to 6.6, 2.00 to 2; whole numbers such as 220 are left alone.
 String _trimZeros(String s) => s.contains('.') ? s.replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '') : s;
+
+/// An electrolytic capacitor: a can with its value, its voltage rating and the stripe that marks the negative lead.
+class CapacitorPainter extends CustomPainter {
+  CapacitorPainter(this.microfarads, this.volts, {this.charged = false});
+
+  final double microfarads;
+  final double volts;
+  final bool charged;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width, h = size.height;
+    final lead = Paint()
+      ..color = const Color(0xFFB5B9BE)
+      ..strokeWidth = w * 0.06;
+    canvas.drawLine(Offset(w * 0.32, h * 0.8), Offset(w * 0.32, h), lead);
+    canvas.drawLine(Offset(w * 0.68, h * 0.8), Offset(w * 0.68, h), lead);
+    final can = RRect.fromRectAndRadius(Rect.fromLTWH(w * 0.08, h * 0.02, w * 0.84, h * 0.8), Radius.circular(w * 0.18));
+    canvas.drawRRect(can, Paint()..color = const Color(0xFF1F3A68));
+    // The negative stripe on the side of the '-' lead.
+    canvas.save();
+    canvas.clipRRect(can);
+    canvas.drawRect(Rect.fromLTWH(w * 0.66, 0, w * 0.2, h), Paint()..color = const Color(0xFFB9C6DA));
+    canvas.restore();
+    canvas.drawRRect(
+      can,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = w * 0.04
+        ..color = charged ? const Color(0xFFF2A900) : const Color(0xFF0E1A30),
+    );
+    final value = microfarads >= 1000 ? '${_trimZeros((microfarads / 1000).toStringAsFixed(1))}m' : _trimZeros(microfarads.toStringAsFixed(microfarads >= 10 ? 0 : 1));
+    final label = TextPainter(
+      text: TextSpan(children: [
+        TextSpan(text: '$value\n', style: TextStyle(fontFamily: 'Inter', fontSize: w * 0.2, fontWeight: FontWeight.w800, color: Colors.white)),
+        TextSpan(text: 'µF\n', style: TextStyle(fontFamily: 'Inter', fontSize: w * 0.15, fontWeight: FontWeight.w600, color: Colors.white)),
+        TextSpan(text: '${_trimZeros(volts.toStringAsFixed(1))}V', style: TextStyle(fontFamily: 'Inter', fontSize: w * 0.15, color: const Color(0xFFDDE5F0))),
+      ]),
+      textAlign: TextAlign.center,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: w * 0.6);
+    label.paint(canvas, Offset(w * 0.37 - label.width / 2, h * 0.42 - label.height / 2));
+    final minus = TextPainter(
+      text: TextSpan(text: '−', style: TextStyle(fontFamily: 'Inter', fontSize: w * 0.22, fontWeight: FontWeight.w800, color: const Color(0xFF1F3A68))),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    minus.paint(canvas, Offset(w * 0.76 - minus.width / 2, h * 0.3));
+  }
+
+  @override
+  bool shouldRepaint(CapacitorPainter old) => old.microfarads != microfarads || old.volts != volts || old.charged != charged;
+}
+
+/// An inductor: copper turns on a core, with its value.
+class InductorPainter extends CustomPainter {
+  InductorPainter(this.millihenries, {this.active = false});
+
+  final double millihenries;
+  final bool active;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width, h = size.height;
+    final lead = Paint()
+      ..color = const Color(0xFFB5B9BE)
+      ..strokeWidth = h * 0.08;
+    canvas.drawLine(Offset(0, h * 0.5), Offset(w, h * 0.5), lead);
+    final core = RRect.fromRectAndRadius(Rect.fromLTWH(w * 0.14, h * 0.28, w * 0.72, h * 0.44), Radius.circular(h * 0.08));
+    canvas.drawRRect(core, Paint()..color = const Color(0xFF3B3F45));
+    final turn = Paint()
+      ..color = active ? const Color(0xFFE08A3C) : const Color(0xFFC0702F)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = h * 0.07;
+    for (var i = 0; i < 9; i++) {
+      final x = w * (0.18 + i * 0.08);
+      canvas.drawArc(Rect.fromCenter(center: Offset(x, h * 0.5), width: w * 0.08, height: h * 0.62), 0, 3.1416 * 2, false, turn);
+    }
+    final value = millihenries >= 1000 ? '${_trimZeros((millihenries / 1000).toStringAsFixed(2))} H' : '${_trimZeros(millihenries.toStringAsFixed(millihenries >= 10 ? 0 : 1))} mH';
+    final label = TextPainter(
+      text: TextSpan(text: value, style: TextStyle(fontFamily: 'Inter', fontSize: h * 0.2, fontWeight: FontWeight.w700, color: const Color(0xFF1B1B1B))),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    label.paint(canvas, Offset((w - label.width) / 2, h * 0.02));
+  }
+
+  @override
+  bool shouldRepaint(InductorPainter old) => old.millihenries != millihenries || old.active != active;
+}

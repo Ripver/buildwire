@@ -160,8 +160,16 @@ class DeviceDef {
   double get defaultTime => (behavior['default_time_s'] as num?)?.toDouble() ?? 3;
   bool get isTimer => kind == 'timer_on' || kind == 'timer_off';
 
+  /// Drawn by the app from its value (a resistor, capacitor or inductor) rather than from picture files.
+  bool get isDrawn => behavior['drawn'] != null;
+
   /// A resistor's value in ohms (the placed device may override it with `resistance`).
   double get resistance => (behavior['ohms'] as num?)?.toDouble() ?? 1000;
+
+  /// A capacitor's value in farads, an inductor's in henries, and a capacitor's voltage rating.
+  double get farads => (behavior['farads'] as num?)?.toDouble() ?? 1e-3;
+  double get henries => (behavior['henries'] as num?)?.toDouble() ?? 0.1;
+  double get volts => (behavior['volts'] as num?)?.toDouble() ?? 63;
 
   /// A resistor's power rating in watts.
   double get powerRating => (behavior['watts'] as num?)?.toDouble() ?? 0.25;

@@ -2103,10 +2103,15 @@ class AppState extends ChangeNotifier {
 
   // ----- Simulation
 
-  SimResult _solve(Map<int, String> states) => _solver.solve(project, states,
+  SimResult _solve(Map<int, String> states, {double dt = 1e-3}) => _solver.solve(project, states,
+      reactive: _reactive,
+      dt: dt,
       plc: PlcInputs(external: _plcExternal, memory: _plcMemory, now: _simSeconds, stopped: _plcStopped, wall: _now()),
       scripts: _scripts.frames,
       rotors: {for (final d in project.devices) if (defOf(d).kind == 'motor3') d.id: _motorSpeed[d.id] ?? 0});
+
+  /// The voltage of each capacitor and the current of each inductor, carried from one solution to the next.
+  final Map<int, double> _reactive = {};
 
   /// Each induction motor's shaft speed, per unit of 50 Hz synchronous speed, negative when turning backwards.
   final Map<int, double> _motorSpeed = {};
@@ -2207,6 +2212,7 @@ class AppState extends ChangeNotifier {
     _elapsed = 0;
     _logEvent('Simulasi dimulai.');
     _motorSpeed.clear();
+    _reactive.clear();
     _scripts.start(project, defs);
     _scriptErrorsShown.clear();
     _apply(_solve(simStates), silent: true);
@@ -2280,9 +2286,12 @@ class AppState extends ChangeNotifier {
       changed = true;
     }
     if (_turnMotors(seconds)) changed = true;
+    // Capacitors and inductors change with time even when nothing else does.
+    final reactiveTick = project.devices.any((d) => const {'capacitor', 'inductor'}.contains(defOf(d).kind));
+    if (reactiveTick) changed = true;
     final tripped = _heatProtection(seconds, next);
     final blast = _wear(seconds, next);
-    if (changed || tripped != null || blast != null) _apply(_solve(next));
+    if (changed || tripped != null || blast != null) _apply(_solve(next, dt: reactiveTick ? seconds : 1e-3));
     if (tripped != null) {
       _logEvent('${tripped.tag} trip karena beban lebih.');
       _setStatus('${tripped.tag} trip karena beban lebih. Kurangi beban, matikan, lalu nyalakan lagi.', StatusKind.error);
@@ -2853,6 +2862,9 @@ class AppState extends ChangeNotifier {
     if (operated != null) before[operated] = operatedFrom!;
     simStates = result.states;
     simResult = result;
+    _reactive
+      ..clear()
+      ..addAll(result.reactive);
     if (!silent) {
       _playChanges(before, result.states);
       _logChanges(before, result.states);

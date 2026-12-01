@@ -927,10 +927,49 @@ def _rated_control(behavior, rated, low, high):
     behavior["controls"] = controls
 
 
+def reactive_devices():
+    """An electrolytic capacitor and an inductor, drawn by the app from their value (no picture files)."""
+    group = "Komponen pasif"
+    base = {"category": "loads", "category_label": "Beban", "ratings": {}, "sounds": {}, "loop_sounds": {}, "art": "device", "raster": False, "group": group, "source": "buildwire"}
+    capacitor = dict(base, **{
+        "format": "starter-device/2", "id": "capacitor_electrolytic", "name": "Kapasitor elektrolit", "name_id": "Kapasitor elektrolit",
+        "designator": "C", "size_mm": {"width": 14, "height": 26},
+        "terminals": [
+            {"id": "+", "x": 0.32, "y": 0.97, "side": "bottom", "class": "control"},
+            {"id": "-", "x": 0.68, "y": 0.97, "side": "bottom", "class": "control"},
+        ],
+        "states": {"off": "", "charged": ""}, "default_state": "off",
+        "behavior": {
+            "kind": "capacitor", "drawn": "capacitor", "farads": 0.001, "volts": 63,
+            "controls": [
+                {"key": "capacitance_uf", "label": "Kapasitansi", "unit": "\u00b5F", "min": 1, "max": 100000, "default": 1000, "scale": "log", "series": "E12"},
+                {"key": "voltage_rating", "label": "Rating tegangan", "unit": "V", "min": 6.3, "max": 450, "default": 63, "series": "capvolts"},
+            ],
+        },
+    })
+    inductor = dict(base, **{
+        "format": "starter-device/2", "id": "inductor_choke", "name": "Induktor", "name_id": "Induktor",
+        "designator": "L", "size_mm": {"width": 30, "height": 18},
+        "terminals": [
+            {"id": "1", "x": 0.03, "y": 0.5, "side": "left", "class": "control"},
+            {"id": "2", "x": 0.97, "y": 0.5, "side": "right", "class": "control"},
+        ],
+        "states": {"off": "", "on": ""}, "default_state": "off",
+        "behavior": {
+            "kind": "inductor", "drawn": "inductor", "henries": 0.1, "ohms": 1,
+            "controls": [
+                {"key": "inductance_mh", "label": "Induktansi", "unit": "mH", "min": 0.1, "max": 10000, "default": 100, "scale": "log", "series": "E12"},
+                {"key": "winding_ohms", "label": "Hambatan lilitan", "unit": "\u03a9", "min": 0.01, "max": 1000, "default": 1, "scale": "log"},
+            ],
+        },
+    })
+    return [capacitor, inductor]
+
+
 def main():
     index = json.loads(INDEX.read_text(encoding="utf-8"))
     by_id = {dev["id"]: dev for dev in index}
-    added = [dc_variant(by_id[src], new, name) for src, new, name in DC_VARIANTS if src in by_id] + generic_dc_devices(index) + zelio_devices() + ladn22_devices() + chint_f4_devices() + battery_devices()
+    added = [dc_variant(by_id[src], new, name) for src, new, name in DC_VARIANTS if src in by_id] + generic_dc_devices(index) + zelio_devices() + ladn22_devices() + chint_f4_devices() + battery_devices() + reactive_devices()
     index = [dev for dev in index if dev["id"] not in {a["id"] for a in added}] + added
     by_id = {dev["id"]: dev for dev in index}
     low = low_voltage_devices(by_id)

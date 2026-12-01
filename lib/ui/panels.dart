@@ -96,6 +96,10 @@ double snapToSeries(double v, String? series) {
     const sizes = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 10.0, 13.0, 16.0, 20.0, 25.0, 32.0, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0];
     return sizes.reduce((a, b) => (a - v).abs() <= (b - v).abs() ? a : b);
   }
+  if (series == 'capvolts') {
+    const ratings = [6.3, 10.0, 16.0, 25.0, 35.0, 50.0, 63.0, 100.0, 160.0, 200.0, 250.0, 400.0, 450.0];
+    return ratings.reduce((a, b) => (a - v).abs() <= (b - v).abs() ? a : b);
+  }
   if (series == 'power') {
     const ratings = [0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
     return ratings.reduce((a, b) => (math.log(a) - math.log(v)).abs() <= (math.log(b) - math.log(v)).abs() ? a : b);

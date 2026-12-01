@@ -330,8 +330,15 @@ class _DeviceViewState extends State<_DeviceView> {
                   app.stateOf(device) == 'exploded',
                   def.batterySlots != null
                       ? _batteryHolder(app, device, def, width, height)
-                      : def.behavior['drawn'] == 'resistor'
-                          ? DeviceArt(def: def, state: app.stateOf(device), width: width, height: height, ohms: device.number('resistance', def.resistance))
+                      : def.behavior['drawn'] != null
+                          ? DeviceArt(
+                              def: def,
+                              state: app.stateOf(device),
+                              width: width,
+                              height: height,
+                              ohms: device.number('resistance', def.resistance),
+                              values: {for (final c in def.controls) c.key: device.number(c.key, c.fallback)},
+                            )
                           : def.isCustom
                           ? _customArt(app, device, def, width, height)
                           : def.isRaster

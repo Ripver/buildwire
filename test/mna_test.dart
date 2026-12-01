@@ -84,4 +84,47 @@ void main() {
     expect(parts[0]!.re, closeTo(10 * (1 / 100) / (1 / 100 + 1 / 1 + 1 / 100), 0.01), reason: 'the coil is nearly a short at DC');
     expect(parts[50]!.abs, lessThan(1), reason: 'at 50 Hz the coil blocks most of the AC');
   });
+
+  test('an RC circuit charges to 63 % in one time constant and discharges the same way', () {
+    // 1 kΩ and 1000 µF: τ = 1 s, stepped every 10 ms.
+    double v = 0;
+    const dt = 0.01;
+    Network step(bool supply) {
+      final net = Network();
+      final plus = net.node('+'), cap = net.node('c');
+      if (supply) net.addSource(plus, Network.earth, const Cx(10), 0, const Impedance(1e-6), 's');
+      net.addElement(plus, cap, const Impedance(1000), 'r');
+      if (!supply) net.addElement(plus, Network.earth, const Impedance(1e-3), 'short');
+      net.addCapacitor(cap, Network.earth, 1e-3, v, dt, 'c', esr: 0);
+      net.solve();
+      v = net.stateAfter(net.elements.firstWhere((e) => e.isCapacitor));
+      return net;
+    }
+
+    for (var i = 0; i < 100; i++) {
+      step(true);
+    }
+    expect(v, closeTo(10 * (1 - math.exp(-1)), 0.05), reason: '6.32 V after one time constant');
+    for (var i = 0; i < 400; i++) {
+      step(true);
+    }
+    expect(v, closeTo(10, 0.1), reason: 'fully charged after five time constants');
+    for (var i = 0; i < 100; i++) {
+      step(false);
+    }
+    expect(v, closeTo(10 * math.exp(-1), 0.05), reason: '3.68 V after one time constant of discharge');
+  });
+
+  test('a capacitor blocks DC but passes AC, and an inductor the other way round', () {
+    final net = Network();
+    final a = net.node('a');
+    net.addSource(a, Network.earth, const Cx(10), 50, const Impedance(1e-6), 'ac');
+    final mid = net.node('m');
+    // 100 µF at 50 Hz: 31.8 Ω.
+    net.addCapacitor(a, mid, 100e-6, 0, 0.01, 'c', esr: 0);
+    net.addElement(mid, Network.earth, const Impedance(31.83), 'r');
+    net.solve();
+    final across = Network.rms(net.between(mid, Network.earth));
+    expect(across, closeTo(10 / math.sqrt(2), 0.05), reason: 'equal reactance and resistance: 70.7 % of the supply');
+  });
 }

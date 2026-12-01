@@ -101,7 +101,12 @@ class SimResult {
     this.instantTrips = const {},
     this.faultAmps = const {},
     this.residualAmps = const {},
+    this.reactive = const {},
   });
+
+  /// What each capacitor (its voltage) and inductor (its current) holds at the end of this solution, to carry into
+  /// the next time step.
+  final Map<int, double> reactive;
 
   /// The current leaking past each residual current device, in amperes.
   final Map<int, double> residualAmps;
@@ -194,7 +199,8 @@ class Solver {
 
   /// [rotors] gives each induction motor's speed, per unit of 50 Hz synchronous speed (negative when turning
   /// backwards). A motor not listed is taken as running at its rated speed when it has supply: the steady state.
-  SimResult solve(Project project, Map<int, String> input, {PlcInputs plc = const PlcInputs(), Map<int, ScriptFrame> scripts = const {}, Map<int, double>? rotors}) {
+  SimResult solve(Project project, Map<int, String> input,
+      {PlcInputs plc = const PlcInputs(), Map<int, ScriptFrame> scripts = const {}, Map<int, double>? rotors, Map<int, double> reactive = const {}, double dt = 1e-3}) {
 
     final states = Map<int, String>.of(input);
     final seen = <String>{};
@@ -223,6 +229,10 @@ class Solver {
         motorTorque: result.motorTorque,
         instantTrips: instant,
         faultAmps: faultAmps,
+        reactive: {
+          for (final e in nets.network.elements)
+            if (e.isCapacitor || e.isInductor) int.parse(e.key.split(':')[1]): nets.network.stateAfter(e),
+        },
         residualAmps: {
           for (final device in project.devices)
             if (residualTripOf(device, defs[device.defId]!) != null) device.id: nets.residualCurrent(device.id),
@@ -231,7 +241,7 @@ class Solver {
     }
 
     for (var iteration = 0; iteration < _maxIterations; iteration++) {
-      var nets = _Nets.build(project, defs, states, scripts, rotors);
+      var nets = _Nets.build(project, defs, states, scripts, rotors, reactive, dt);
       // An overcurrent past a breaker's magnetic release, or current leaking past a residual current device, opens
       // it at once. Each solution opens the most sensitive one first and looks again.
       final trip = _instantTrip(project, states, nets);
@@ -259,7 +269,7 @@ class Solver {
         states[breaker] = 'tripped';
         tripped ??= breaker;
         fault = SimFault.shortCircuitTripped;
-        nets = _Nets.build(project, defs, states, scripts, rotors);
+        nets = _Nets.build(project, defs, states, scripts, rotors, reactive, dt);
         if (nets.hasShort) continue;
       }
 
@@ -276,10 +286,10 @@ class Solver {
 
       final signature = (states.entries.map((e) => '${e.key}=${e.value}').toList()..sort()).join(',');
       if (!seen.add(signature)) {
-        return finish(_Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null);
+        return finish(_Nets.build(project, defs, states, scripts, rotors, reactive, dt), SimFault.unstable, null);
       }
     }
-    return finish(_Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null);
+    return finish(_Nets.build(project, defs, states, scripts, rotors, reactive, dt), SimFault.unstable, null);
   }
 
   LadderProgram programOf(PlacedDevice device) => LadderProgram.of(device.data);
@@ -313,6 +323,10 @@ class Solver {
   String _nextState(PlacedDevice device, DeviceDef def, String state, _Nets nets, PlcInputs plc, ScriptFrame? frame) {
     if (state == kExploded) return state;
     switch (def.kind) {
+      case 'capacitor':
+        return nets.voltage(device.id, '+', '-').volts >= 0.5 ? 'charged' : 'off';
+      case 'inductor':
+        return nets.voltage(device.id, '1', '2').volts >= 0.05 || (nets.network.find('${device.id}:1') != null && _inductorAmps(nets, device.id) > 0.01) ? 'on' : 'off';
       case 'resistor' || 'potentiometer':
         // Shown warm while it carries current.
         final (a, b) = def.kind == 'resistor' ? def.resistorTerminals : ('Z1', 'Z2');
@@ -354,6 +368,13 @@ class Solver {
       default:
         return state;
     }
+  }
+
+  static double _inductorAmps(_Nets nets, int id) {
+    for (final e in nets.network.elements) {
+      if (e.key == 'l:$id:0') return Network.rms(nets.network.currentOf(e));
+    }
+    return 0;
   }
 
   /// A device's state in which its poles carry current: on, or normal (and held stop) for an overload relay.
@@ -408,6 +429,8 @@ class Solver {
       return nets.voltage(device.id, a, b);
     }
     if (def.kind == 'potentiometer') return nets.voltage(device.id, 'Z1', 'Z2');
+    if (def.kind == 'capacitor') return nets.voltage(device.id, '+', '-');
+    if (def.kind == 'inductor') return nets.voltage(device.id, '1', '2');
     for (final terminal in [...def.contacts.map((c) => c.a), ...def.outputs.keys]) {
       final reading = nets.toNeutral(device.id, terminal);
       if (reading.volts > 0) return reading;
@@ -451,6 +474,17 @@ class Solver {
         } else if (reading.volts > 0 && reading.volts < rated.volts * 0.85) {
           warnings.add(SimWarning(device.id, WarningCode.undervoltage));
         }
+      }
+      if (def.kind == 'capacitor') {
+        // An electrolytic capacitor fails above its rated voltage, and quickly when charged the wrong way round.
+        final v = nets.voltage(device.id, '+', '-');
+        final rating = device.number('voltage_rating', def.volts);
+        if (v.volts > rating * 1.1) {
+          warnings.add(SimWarning(device.id, WarningCode.overvoltage));
+          strain(device.id, _overvoltage(v.volts.toDouble(), rating));
+        }
+        if (v.supply == 'dc' && v.signed < -1.5) strain(device.id, Stress(2, DamageCause.wrongSupply, volts: v.signed.abs(), rated: rating));
+        if (v.supply == 'ac' && v.volts > 1.5) strain(device.id, Stress(3, DamageCause.wrongSupply, volts: v.volts.toDouble(), rated: rating));
       }
       if (def.kind == 'resistor' || def.kind == 'potentiometer') {
         // A resistor turns its current into heat. Past its rating it runs hot; well past it, it burns out, sooner
@@ -787,9 +821,11 @@ class _MotorResult {
 
 /// Union-find over terminals for one set of device states.
 class _Nets {
-  _Nets._(this._project, this._defs, this._states, this._scripts, this._rotors);
+  _Nets._(this._project, this._defs, this._states, this._scripts, this._rotors, this._reactive, this._dt);
 
   final Map<int, double>? _rotors;
+  final Map<int, double> _reactive;
+  final double _dt;
   final Project _project;
   final Map<String, DeviceDef> _defs;
   final Map<int, String> _states;
@@ -820,7 +856,7 @@ class _Nets {
 
   /// The circuit as a network of impedances and sources, solved on first use. Searching for a breaker to trip only
   /// needs the topology, so it never pays for this.
-  Network get network => _network ??= (_NetworkBuilder(_project, _defs, _states, _scripts, this, _rotors).build()..solve());
+  Network get network => _network ??= (_NetworkBuilder(_project, _defs, _states, _scripts, this, _rotors, _reactive, _dt).build()..solve());
 
   final Map<String, String> _parent = {};
   final Map<String, Set<String>> _labels = {};
@@ -857,8 +893,9 @@ class _Nets {
 
   double _hertzOf(String line) => _lineHertz[line] ?? _hertz;
 
-  factory _Nets.build(Project project, Map<String, DeviceDef> defs, Map<int, String> states, [Map<int, ScriptFrame> scripts = const {}, Map<int, double>? rotors]) {
-    final nets = _Nets._(project, defs, states, scripts, rotors);
+  factory _Nets.build(Project project, Map<String, DeviceDef> defs, Map<int, String> states,
+      [Map<int, ScriptFrame> scripts = const {}, Map<int, double>? rotors, Map<int, double> reactive = const {}, double dt = 1e-3]) {
+    final nets = _Nets._(project, defs, states, scripts, rotors, reactive, dt);
     for (final wire in project.wires) {
       nets._union(wire.a.key, wire.b.key);
     }
@@ -1076,9 +1113,11 @@ class _Nets {
 /// Turns a project into a [Network]: a node per terminal, wires as copper, closed contacts as contact resistance,
 /// loads, resistors and windings as impedances, and supplies as sources with an internal impedance.
 class _NetworkBuilder {
-  _NetworkBuilder(this.project, this.defs, this.states, this.scripts, this.nets, this.rotors);
+  _NetworkBuilder(this.project, this.defs, this.states, this.scripts, this.nets, this.rotors, this.reactive, this.dt);
 
   final Map<int, double>? rotors;
+  final Map<int, double> reactive;
+  final double dt;
 
   final Project project;
   final Map<String, DeviceDef> defs;
@@ -1172,6 +1211,13 @@ class _NetworkBuilder {
         final ohms = math.max(device.number('resistance', def.resistance), 1e-3);
         final (a, b) = def.resistorTerminals;
         net.addElement(_n(id, a), _n(id, b), Impedance(ohms), 'l:$id:0');
+      case 'capacitor':
+        final farads = device.number('capacitance_uf', def.farads * 1e6) * 1e-6;
+        net.addCapacitor(_n(id, '+'), _n(id, '-'), farads, reactive[id] ?? 0, dt, 'l:$id:0');
+      case 'inductor':
+        final henries = device.number('inductance_mh', def.henries * 1e3) * 1e-3;
+        final ohms = device.number('winding_ohms', def.resistance);
+        net.addInductor(_n(id, '1'), _n(id, '2'), henries, ohms, reactive[id] ?? 0, dt, 'l:$id:0');
       case 'potentiometer':
         final ohms = math.max(device.number('resistance', def.resistance), 1e-3);
         final position = (device.number('position', 50) / 100).clamp(0.0, 1.0);
@@ -1218,8 +1264,9 @@ class _NetworkBuilder {
     });
     final positive = byLabel['DC+']?.first, negative = byLabel['DC-']?.first;
     if (positive != null && negative != null) {
-      var volts = holder ?? (def.isAdjustable ? device.number('voltage', def.dcVolts) : def.dcVolts);
-      if (volts == 0) return;
+      final volts = holder ?? (def.isAdjustable ? device.number('voltage', def.dcVolts) : def.dcVolts);
+      // An adjustable supply turned down to 0 V still holds its output terminals together through its output stage.
+      if (volts == 0 && !def.isAdjustable) return;
       // Cells have a few tenths of an ohm each; electronic supplies far less.
       final internal = def.isBattery ? 0.15 : (holder != null ? 0.15 * def.batterySlots!.length : 0.02);
       net.addSource(_n(id, positive), _n(id, negative), Cx(volts), 0, Impedance(internal), 'dc:$id');

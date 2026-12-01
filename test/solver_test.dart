@@ -98,6 +98,7 @@ void main() {
         }
       }
       expect(def.states, contains(def.defaultState), reason: def.id);
+      if (def.isDrawn) continue; // drawn by the app from its value
       for (final state in def.states) {
         expect(File(def.assetFor(state)).existsSync(), isTrue, reason: def.assetFor(state));
       }
