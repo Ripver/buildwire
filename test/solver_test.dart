@@ -146,8 +146,10 @@ void main() {
         return sim.solve(c.project, sim.initialStates(c.project)).readings[v]!.volts;
       }
 
-      expect(read('generic_source_ac3', 'L1', 'N'), 230);
+      // A 400 V three-phase system: line to line 400 V, line to neutral 400 / √3.
+      expect(read('generic_source_ac3', 'L1', 'N'), closeTo(230.9, 0.05));
       expect(read('generic_source_ac3', 'L1', 'L3'), 400);
+      expect(read('generic_source_ac', 'L', 'N'), 230);
       expect(read('generic_source_dc24', '+', '-'), 24);
     });
 
@@ -467,7 +469,7 @@ void main() {
       final coil = run.last.measures[run.id('KM1')]!.amps;
       expect(coil, greaterThan(0));
       expect(run.last.measures[run.id('F2')]!.amps, greaterThanOrEqualTo(coil));
-      expect(run.last.measures[run.id('M1')]!.volts, 400);
+      expect(run.last.measures[run.id('M1')]!.volts, closeTo(400, 1), reason: 'a running motor pulls the line a little below 400 V');
 
       final plc = Run(sim, buildPlc());
       plc.set('QF1', 'on');
@@ -514,9 +516,13 @@ void main() {
       star.set('QF1', 'on');
       star.set('F2', 'on');
       star.tap('S1');
-      final starAmps = star.last.measures[star.id('M1')]!.amps;
+      // From the supply's side (the main breaker's L2 pole, which feeds no control circuit), delta draws three times
+      // what star does. On the motor's own six cables each carries a winding current, which only rises by √3.
+      final starLine = star.last.poleAmps[star.id('QF1')]!['3']!;
+      final starCable = star.last.measures[star.id('M1')]!.amps;
       star.set('KT1', 'closed');
-      expect(star.last.measures[star.id('M1')]!.amps, closeTo(starAmps * 3, 0.01));
+      expect(star.last.poleAmps[star.id('QF1')]!['3']!, closeTo(starLine * 3, starLine * 0.05));
+      expect(star.last.measures[star.id('M1')]!.amps, closeTo(starCable * 1.732, starCable * 0.05));
 
       final c = Circuit();
       final g = c.add('generic_source_ac3'), m = c.add('motor_6_terminales');
@@ -525,7 +531,9 @@ void main() {
       c.wire(m, 'U2', m, 'V2');
       c.wire(m, 'V2', m, 'W2');
       final stalled = sim.solve(c.project, sim.initialStates(c.project));
-      expect(stalled.measures[m]!.amps, greaterThan(amps * 5));
+      // In star on 400 V this motor runs at a third of its delta current. Missing a phase, it cannot start: two windings
+      // at locked-rotor impedance in series across 400 V, about 0.87 of the locked-rotor current, four times rated.
+      expect(stalled.measures[m]!.amps, greaterThan(amps / 3 * 3.5));
     });
   });
 

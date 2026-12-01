@@ -2103,7 +2103,62 @@ class AppState extends ChangeNotifier {
   // ----- Simulation
 
   SimResult _solve(Map<int, String> states) => _solver.solve(project, states,
-      plc: PlcInputs(external: _plcExternal, memory: _plcMemory, now: _simSeconds, stopped: _plcStopped, wall: _now()), scripts: _scripts.frames);
+      plc: PlcInputs(external: _plcExternal, memory: _plcMemory, now: _simSeconds, stopped: _plcStopped, wall: _now()),
+      scripts: _scripts.frames,
+      rotors: {for (final d in project.devices) if (defOf(d).kind == 'motor3') d.id: _motorSpeed[d.id] ?? 0});
+
+  /// Each induction motor's shaft speed, per unit of 50 Hz synchronous speed, negative when turning backwards.
+  final Map<int, double> _motorSpeed = {};
+
+  /// Shaft speed of a motor, per unit of synchronous speed.
+  double motorSpeed(PlacedDevice device) => _motorSpeed[device.id] ?? 0;
+
+  /// Inertia constant (seconds) and the load: a pump or fan, whose torque rises with the square of speed and meets
+  /// the motor's rated torque at rated speed.
+  static const double _inertia = 0.5;
+  static final double _loadAtSync = 1 / ((1 - InductionMotor.ratedSlip) * (1 - InductionMotor.ratedSlip));
+
+  /// Turns every induction motor's shaft for [seconds] with the torque the last solution gave. Returns whether any
+  /// is still changing speed, which needs a new solution (its current depends on its slip).
+  bool _turnMotors(double seconds) {
+    final result = simResult;
+    if (result == null) return false;
+    var changing = false;
+    for (final device in project.devices) {
+      if (defOf(device).kind != 'motor3') continue;
+      final id = device.id;
+      final state = simStates[id];
+      final direction = state == 'run_fwd' ? 1.0 : (state == 'run_rev' ? -1.0 : 0.0);
+      final singlePhasing = result.warnings.any((w) => w.deviceId == id && w.code == WarningCode.singlePhasing);
+      final hertz = (result.measures[id]?.hertz ?? 50).toDouble();
+      final sync = direction * hertz / 50;
+      var speed = _motorSpeed[id] ?? 0;
+      // How strongly the motor pulls compared with rated voltage (a third in star, less on a weak supply): the
+      // solved torque against the curve at the present slip.
+      double slipAt(double w) => sync == 0 ? 1 : (sync - w) / sync;
+      final te = (result.motorTorque[id] ?? 0).abs();
+      final curve = InductionMotor.torquePu(singlePhasing ? 1 - speed.abs().clamp(0.0, 1 - InductionMotor.ratedSlip) : slipAt(speed)).abs();
+      final strength = curve < 1e-6 ? 0.0 : te / curve;
+      const steps = 40;
+      final h = seconds / steps;
+      final before = speed;
+      for (var i = 0; i < steps; i++) {
+        double drive;
+        if (singlePhasing) {
+          // A pulsating field keeps a turning rotor going at reduced strength, and cannot start a still one.
+          drive = speed.abs() < 0.01 ? 0 : speed.sign * 0.5 * strength * InductionMotor.torquePu(math.max(InductionMotor.ratedSlip, 1 - speed.abs()));
+        } else {
+          drive = direction == 0 ? 0 : direction * strength * InductionMotor.torquePu(slipAt(speed));
+        }
+        final load = _loadAtSync * speed * speed.abs() + 0.02 * speed.sign;
+        speed += (drive - load) / (2 * _inertia) * h;
+        if (direction == 0 && !singlePhasing && speed.abs() < 0.002) speed = 0;
+      }
+      _motorSpeed[id] = speed;
+      if ((speed - before).abs() > 1e-4) changing = true;
+    }
+    return changing;
+  }
 
   /// The Sakti programs of programmed devices while the simulation runs.
   final ScriptRuntime _scripts = ScriptRuntime();
@@ -2150,6 +2205,7 @@ class AppState extends ChangeNotifier {
     events.clear();
     _elapsed = 0;
     _logEvent('Simulasi dimulai.');
+    _motorSpeed.clear();
     _scripts.start(project, defs);
     _scriptErrorsShown.clear();
     _apply(_solve(simStates), silent: true);
@@ -2168,6 +2224,7 @@ class AppState extends ChangeNotifier {
     _ticker?.cancel();
     _ticker = null;
     _scripts.stop();
+    _motorSpeed.clear();
     _timerStarted.clear();
     simStates = {};
     simResult = null;
@@ -2221,6 +2278,7 @@ class AppState extends ChangeNotifier {
       _scripts.step(simResult, seconds);
       changed = true;
     }
+    if (_turnMotors(seconds)) changed = true;
     final tripped = _heatProtection(seconds, next);
     final blast = _wear(seconds, next);
     if (changed || tripped != null || blast != null) _apply(_solve(next));
@@ -2881,6 +2939,9 @@ class AppState extends ChangeNotifier {
   double _rotorTarget(PlacedDevice device, SimResult result) {
     final state = simStates[device.id];
     final def = defOf(device);
+    // A three-phase motor shows the speed its shaft really has.
+    // Shown against rated speed, so a motor running normally reads 1.
+    if (def.kind == 'motor3') return ((_motorSpeed[device.id] ?? 0).abs() / (1 - InductionMotor.ratedSlip)).clamp(0.0, 1.25);
     if (def.kind == 'motor_dc') {
       if (state != 'run_fwd' && state != 'run_rev') return 0;
       final volts = result.measures[device.id]?.volts ?? def.load!.volts;

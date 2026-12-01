@@ -1,10 +1,11 @@
-import 'script_frame.dart';
 import 'dart:math' as math;
 
 import '../model/device_def.dart';
 import '../model/project.dart';
 import 'ladder.dart';
+import 'mna.dart';
 import 'plc.dart';
+import 'script_frame.dart';
 
 enum SimFault { none, shortCircuitTripped, shortCircuitUnprotected, unstable }
 
@@ -95,7 +96,11 @@ class SimResult {
     this.trippedDeviceId,
     this.poleAmps = const {},
     this.probe,
+    this.motorTorque = const {},
   });
+
+  /// Each induction motor's electromagnetic torque, per unit of its rated torque (negative turns it backwards).
+  final Map<int, double> motorTorque;
 
   /// Current through each closed contact (or program-made connection) of each device, keyed by device id then pole.
   final Map<int, Map<String, double>> poleAmps;
@@ -173,21 +178,24 @@ class Solver {
         for (final device in project.devices) device.id: defs[device.defId]!.defaultState,
       };
 
-  SimResult solve(Project project, Map<int, String> input, {PlcInputs plc = const PlcInputs(), Map<int, ScriptFrame> scripts = const {}}) {
+  /// [rotors] gives each induction motor's speed, per unit of 50 Hz synchronous speed (negative when turning
+  /// backwards). A motor not listed is taken as running at its rated speed when it has supply: the steady state.
+  SimResult solve(Project project, Map<int, String> input, {PlcInputs plc = const PlcInputs(), Map<int, ScriptFrame> scripts = const {}, Map<int, double>? rotors}) {
+
     final states = Map<int, String>.of(input);
     final seen = <String>{};
     var fault = SimFault.none;
     int? tripped;
 
     for (var iteration = 0; iteration < _maxIterations; iteration++) {
-      var nets = _Nets.build(project, defs, states, scripts);
+      var nets = _Nets.build(project, defs, states, scripts, rotors);
       if (nets.hasShort) {
         final breaker = _findBreakerToTrip(project, states, scripts);
         if (breaker == null) return _finish(project, states, nets, SimFault.shortCircuitUnprotected, null, plc, scripts);
         states[breaker] = 'tripped';
         tripped ??= breaker;
         fault = SimFault.shortCircuitTripped;
-        nets = _Nets.build(project, defs, states, scripts);
+        nets = _Nets.build(project, defs, states, scripts, rotors);
         if (nets.hasShort) continue;
       }
 
@@ -204,10 +212,10 @@ class Solver {
 
       final signature = (states.entries.map((e) => '${e.key}=${e.value}').toList()..sort()).join(',');
       if (!seen.add(signature)) {
-        return _finish(project, states, _Nets.build(project, defs, states, scripts), SimFault.unstable, null, plc, scripts);
+        return _finish(project, states, _Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null, plc, scripts);
       }
     }
-    return _finish(project, states, _Nets.build(project, defs, states, scripts), SimFault.unstable, null, plc, scripts);
+    return _finish(project, states, _Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null, plc, scripts);
   }
 
   LadderProgram programOf(PlacedDevice device) => LadderProgram.of(device.data);
@@ -310,7 +318,7 @@ class Solver {
     final measures = <int, Measure>{};
     final timers = <int, Map<String, double>>{};
     final memory = <int, PlcMemory>{};
-    final flow = _Flow(project, defs, states, nets, scripts);
+    final flow = _Readout(project, defs, nets);
     final stress = <int, Stress>{};
     void strain(int id, Stress? next) {
       if (next == null) return;
@@ -339,19 +347,12 @@ class Solver {
         } else if (reading.volts > 0 && reading.volts < rated.volts * 0.85) {
           warnings.add(SimWarning(device.id, WarningCode.undervoltage));
         }
-        // A coil or electronics draws whenever it has voltage. A load only draws while it is on.
-        final state = states[device.id] ?? '';
-        final powered = def.load == null || state == 'on' || state.startsWith('run');
-        if (reading.volts > 0 && powered && supplyMatches(rated, reading)) {
-          flow.addLoad(device.id, rated.a, rated.b, reading, def.impedance(device, rated));
-        }
       }
       if (def.kind == 'motor3') {
         final motor = nets.motorState(device.id);
         if (motor.singlePhasing) warnings.add(SimWarning(device.id, WarningCode.singlePhasing));
         if (motor.unconnected) warnings.add(SimWarning(device.id, WarningCode.motorUnconnected));
         if (motor.state != 'stopped' && !nets.isEarthed(device.id, 'PE')) warnings.add(SimWarning(device.id, WarningCode.motorNoEarth));
-        flow.addMotor(device, def, motor, nets);
         final line = nets.voltage(device.id, 'U1', 'V1');
         if (motor.singlePhasing) strain(device.id, const Stress(10, DamageCause.lockedRotor));
         if (motor.state != 'stopped') {
@@ -419,7 +420,8 @@ class Solver {
       channels: channels,
       stress: stress,
       trippedDeviceId: tripped,
-      poleAmps: {for (final e in flow._poles.entries) e.key: Map.of(e.value)},
+      poleAmps: flow.poles,
+      motorTorque: flow.torque,
       probe: nets.voltage,
     );
   }
@@ -506,152 +508,151 @@ Iterable<(String, String)> seatedLinks(Project project) sync* {
   }
 }
 
-/// Adds load currents along paths back to the source.
-class _Flow {
-  _Flow(this.project, this.defs, this.states, this.nets, Map<int, ScriptFrame> scripts) {
-    for (final wire in project.wires) {
-      _link(wire.a.key, wire.b.key, null, null, wire);
+/// Currents and power read from the solved network: per wire, per contact (pole), per load.
+class _Readout {
+  _Readout(this.project, this.defs, this.nets) {
+    final net = nets.network;
+    for (final e in net.elements) {
+      final parts = net.currentOf(e);
+      var amps = Network.rms(parts);
+      // What leaks through the solver's tiny conductance to earth is not a current anyone would measure.
+      if (amps < 1e-4) amps = 0;
+      final key = e.key.split(':');
+      switch (key[0]) {
+        case 'w':
+          wireAmps[int.parse(key[1])] = amps * _direction(net, e, parts);
+        case 'p':
+          final device = int.parse(key[1]);
+          final pole = key.sublist(2).join(':');
+          final poles = _poles.putIfAbsent(device, () => {});
+          poles[pole] = (poles[pole] ?? 0) + amps;
+          // The power a pole passes on, from the line side: its voltage to earth times its current.
+          _watts[device] = (_watts[device] ?? 0) + _power(net.between(e.a, Network.earth), parts).abs();
+        case 'l':
+          final device = int.parse(key[1]);
+          loadWatts[device] = (loadWatts[device] ?? 0) + _power(net.between(e.a, e.b), parts);
+          loadAmps[device] = (loadAmps[device] ?? 0) + amps;
+        case 'm':
+          final device = int.parse(key[1]);
+          if (key[3] == 's') loadWatts[device] = (loadWatts[device] ?? 0) + _power(net.between(e.a, net.find('$device:${const ['U2', 'V2', 'W2'][int.parse(key[2])]}') ?? e.b), parts);
+          if (key[3] == 'r') {
+            // Air-gap power 3 |I2|² R2/s, one winding at a time: the electromagnetic torque.
+            final slip = double.parse(key.sublist(4).join(':'));
+            _airGap[device] = (_airGap[device] ?? 0) + amps * amps * e.z.r * (slip < 0 ? -1 : 1) * (slip.abs() < 1e-9 ? 0 : 1);
+          }
+      }
     }
-    for (final (a, b) in seatedLinks(project)) {
-      _link(a, b, null, null, null);
+    for (final s in net.sources) {
+      final key = s.key.split(':');
+      if (key[0] != 'ac' && key[0] != 'dc') continue;
+      final parts = net.sourceCurrent(s);
+      var amps = Network.rms(parts);
+      if (amps < 1e-4) amps = 0;
+      final device = int.parse(key[1]);
+      final pole = key.length > 2 ? key[2] : 'DC';
+      final poles = _poles.putIfAbsent(device, () => {});
+      poles[pole] = (poles[pole] ?? 0) + amps;
+      _watts[device] = (_watts[device] ?? 0) + _power(net.between(s.a, s.b), parts);
     }
     for (final device in project.devices) {
       final def = defs[device.defId]!;
-      final state = states[device.id];
-      for (final contact in def.contacts) {
-        if (contact.closedIn.contains(state)) _link('${device.id}:${contact.a}', '${device.id}:${contact.b}', device.id, contact.a, null);
-      }
-      if (def.kind == 'plc') {
-        final bits = plcBits(state);
-        for (final name in def.plcOutputs) {
-          final (a, b) = plcOutputTerminals(def, name);
-          if (bits.contains(name)) _link('${device.id}:$a', '${device.id}:$b', device.id, name, null);
+      if (def.kind != 'motor3') continue;
+      // Line current: what the supply cables bring into U1, V1 and W1. Links between the motor's own terminals (a
+      // star or delta bridge) are inside its terminal box, so star and delta both come out right.
+      final own = {for (final t in def.terminals) net.find('${device.id}:${t.id}')}..remove(null);
+      var line = 0.0;
+      for (final t in const ['U1', 'V1', 'W1']) {
+        final node = net.find('${device.id}:$t');
+        if (node == null) continue;
+        final total = <double, Cx>{};
+        for (final e in net.elements) {
+          if (e.a != node && e.b != node) continue;
+          final other = e.a == node ? e.b : e.a;
+          if (own.contains(other) || e.key.startsWith('m:${device.id}:')) continue;
+          net.currentOf(e).forEach((hz, i) => total[hz] = (total[hz] ?? Cx.zero) + (e.a == node ? i : -i));
         }
+        line = math.max(line, Network.rms(total));
       }
-      def.outputs.forEach((terminal, _) => _sources.add('${device.id}:$terminal'));
-      final frame = scripts[device.id];
-      if (frame != null && state != kExploded) {
-        for (final (a, b) in frame.closed) {
-          _link('${device.id}:$a', '${device.id}:$b', device.id, '$a-$b', null);
-        }
-        for (final out in frame.outputs) {
-          if (out.volts == 0) continue;
-          for (final t in out.terminals) {
-            _sources.add('${device.id}:$t');
-          }
-        }
+      loadAmps[device.id] = line < 1e-4 ? 0 : line;
+      final motor = InductionMotor.of(device, def);
+      final gap = _airGap[device.id];
+      // Summed over the three windings, so against three times one winding's rated air-gap power.
+      if (gap != null) torque[device.id] = gap / (3 * motor.ratedAirGapPerWinding);
+    }
+    // A meter's current is what passes through its current transformer terminal: half of what the wires there carry.
+    for (final device in project.devices) {
+      final def = defs[device.defId]!;
+      final meter = def.meter;
+      if (meter == null || !def.terminals.any((t) => t.id == 'CT')) continue;
+      final ct = net.find('${device.id}:CT');
+      if (ct == null) continue;
+      var sum = 0.0;
+      Map<double, Cx>? first;
+      for (final e in net.elements) {
+        if (e.a != ct && e.b != ct) continue;
+        final parts = net.currentOf(e);
+        sum += Network.rms(parts);
+        first ??= e.a == ct ? parts : {for (final p in parts.entries) p.key: -p.value};
       }
+      _meterAmps[device.id] = sum / 2;
+      final a = net.find('${device.id}:${meter['a']}'), b = net.find('${device.id}:${meter['b']}');
+      if (first != null && a != null && b != null) _meterWatts[device.id] = _power(net.between(a, b), first).abs();
     }
   }
 
   final Project project;
   final Map<String, DeviceDef> defs;
-  final Map<int, String> states;
   final _Nets nets;
-  final Map<String, List<(String, int?, String?, Wire?)>> _edges = {};
-  final Set<String> _sources = {};
 
-  /// Signed current per wire id, positive from the wire's end a to end b.
+  /// Signed current per wire id, positive from the wire's end a to end b (for AC: the way the power flows).
   final Map<int, double> wireAmps = {};
 
   /// Current per contact, so each pole of a multi-pole device is counted on its own.
   final Map<int, Map<String, double>> _poles = {};
   final Map<int, double> _watts = {};
+  final Map<int, double> _airGap = {};
+
+  /// Per unit of rated torque.
+  final Map<int, double> torque = {};
+  final Map<int, double> _meterAmps = {};
+  final Map<int, double> _meterWatts = {};
   final Map<int, double> loadAmps = {};
   final Map<int, double> loadWatts = {};
 
-  void _link(String a, String b, int? device, String? pole, Wire? wire) {
-    _edges.putIfAbsent(a, () => []).add((b, device, pole, wire));
-    _edges.putIfAbsent(b, () => []).add((a, device, pole, wire));
+  /// Real power from a voltage and a current given per frequency.
+  static double _power(Map<double, Cx> volts, Map<double, Cx> amps) {
+    var p = 0.0;
+    amps.forEach((hz, i) {
+      final v = volts[hz] ?? Cx.zero;
+      p += hz == 0 ? v.re * i.re : (v * i.conj).re;
+    });
+    return p;
   }
 
-  /// Contacts on the shortest path from a terminal to a source terminal, and adds [amps] to the wires on it.
-  /// On the line side current runs from the source to the load; on the return side it runs back.
-  List<(int, String)> _path(String start, double amps, bool lineSide) {
-    final before = <String, (String, int?, String?, Wire?)>{};
-    final seen = {start};
-    final queue = [start];
-    String? found;
-    for (var i = 0; i < queue.length && found == null; i++) {
-      final key = queue[i];
-      if (_sources.contains(key)) {
-        found = key;
-        break;
-      }
-      for (final (next, device, pole, wire) in _edges[key] ?? const <(String, int?, String?, Wire?)>[]) {
-        if (seen.add(next)) {
-          before[next] = (key, device, pole, wire);
-          queue.add(next);
-        }
-      }
-    }
-    final contacts = <(int, String)>[];
-    var at = found;
-    while (at != null && before.containsKey(at)) {
-      final (previous, device, pole, wire) = before[at]!;
-      if (device != null) contacts.add((device, pole!));
-      if (wire != null) {
-        // `previous` is the end nearer the load.
-        final fromAToB = (previous == wire.a.key) != lineSide;
-        wireAmps[wire.id] = (wireAmps[wire.id] ?? 0) + (fromAToB ? amps : -amps);
-      }
-      at = previous;
-    }
-    // The source supplies this current too, counted per terminal.
-    if (found != null) {
-      final parts = found.split(':');
-      contacts.add((int.parse(parts.first), parts.sublist(1).join(':')));
-    }
-    return contacts;
+  /// +1 when current (DC) or power (AC) goes from the element's a to its b, -1 the other way.
+  static double _direction(Network net, NetElement e, Map<double, Cx> parts) {
+    final dc = parts[0]?.re ?? 0;
+    var ac = 0.0;
+    parts.forEach((hz, i) {
+      if (hz != 0) ac += (net.volt(e.a, hz) * i.conj).re;
+    });
+    final useDc = dc.abs() >= Network.rms({for (final p in parts.entries) if (p.key != 0) p.key: p.value});
+    return (useDc ? dc : ac) < 0 ? -1 : 1;
   }
 
-  void _addAlong(String terminal, double amps, double watts, {required bool lineSide}) {
-    final counted = <int>{};
-    for (final (device, pole) in _path(terminal, amps, lineSide)) {
-      final poles = _poles.putIfAbsent(device, () => {});
-      poles[pole] = (poles[pole] ?? 0) + amps;
-      if (counted.add(device)) _watts[device] = (_watts[device] ?? 0) + watts;
-    }
-  }
-
-  void addLoad(int deviceId, String a, String b, Reading reading, double ohms) {
-    final amps = reading.volts / ohms;
-    final watts = reading.volts * amps;
-    loadAmps[deviceId] = amps;
-    loadWatts[deviceId] = watts;
-    // Power is credited once, on the side toward the line. Current flows through both sides.
-    final labelA = nets.labelOf(deviceId, a), labelB = nets.labelOf(deviceId, b);
-    final aIsLine = labelA?.startsWith('L') == true || (dcVoltsOf(labelA) ?? -1) > (dcVoltsOf(labelB) ?? -1);
-    _addAlong('$deviceId:$a', amps, aIsLine ? watts : 0, lineSide: aIsLine);
-    _addAlong('$deviceId:$b', amps, aIsLine ? 0 : watts, lineSide: !aIsLine);
-  }
-
-  void addMotor(PlacedDevice device, DeviceDef def, _MotorResult motor, _Nets nets) {
-    if (motor.state == 'stopped' && !motor.singlePhasing) return;
-    final power = device.number('power_w', def.ratedPower ?? 2200);
-    final lineVolts = nets.voltage(device.id, 'U1', 'V1').volts;
-    final fullLoad = power / (1.732 * 400 * 0.85 * 0.85);
-    // Star draws a third of delta's line current. A motor missing a phase stalls and draws locked-rotor current.
-    final scale = motor.singlePhasing ? 6.0 : (motor.isStar ? 1 / 3 : 1.0);
-    final amps = fullLoad * scale;
-    loadAmps[device.id] = amps;
-    final watts = motor.singlePhasing ? 0.0 : power * scale;
-    loadWatts[device.id] = watts;
-    if (lineVolts >= 0) {
-      for (final terminal in const ['U1', 'V1', 'W1']) {
-        if (nets.labelOf(device.id, terminal) != null) _addAlong('${device.id}:$terminal', amps, watts / 3, lineSide: true);
-      }
-    }
-  }
-
-  /// The largest current through any one pole of a device.
+  /// The largest current through any one pole of a device (or through a meter's current transformer).
   double currentOf(int device) {
+    final meter = _meterAmps[device];
+    if (meter != null) return meter;
     final poles = _poles[device];
     if (poles == null || poles.isEmpty) return 0;
     return poles.values.reduce((a, b) => a > b ? a : b);
   }
 
-  double wattsThrough(int device) => _watts[device] ?? 0;
+  double wattsThrough(int device) => _meterWatts[device] ?? _watts[device] ?? 0;
+
+  /// Each pole's current, for device programs to read.
+  Map<int, Map<String, double>> get poles => {for (final e in _poles.entries) e.key: Map.of(e.value)};
 }
 
 class _MotorResult {
@@ -665,7 +666,18 @@ class _MotorResult {
 
 /// Union-find over terminals for one set of device states.
 class _Nets {
-  _Nets._();
+  _Nets._(this._project, this._defs, this._states, this._scripts, this._rotors);
+
+  final Map<int, double>? _rotors;
+  final Project _project;
+  final Map<String, DeviceDef> _defs;
+  final Map<int, String> _states;
+  final Map<int, ScriptFrame> _scripts;
+  Network? _network;
+
+  /// The circuit as a network of impedances and sources, solved on first use. Searching for a breaker to trip only
+  /// needs the topology, so it never pays for this.
+  Network get network => _network ??= (_NetworkBuilder(_project, _defs, _states, _scripts, this, _rotors).build()..solve());
 
   final Map<String, String> _parent = {};
   final Map<String, Set<String>> _labels = {};
@@ -702,8 +714,8 @@ class _Nets {
 
   double _hertzOf(String line) => _lineHertz[line] ?? _hertz;
 
-  factory _Nets.build(Project project, Map<String, DeviceDef> defs, Map<int, String> states, [Map<int, ScriptFrame> scripts = const {}]) {
-    final nets = _Nets._();
+  factory _Nets.build(Project project, Map<String, DeviceDef> defs, Map<int, String> states, [Map<int, ScriptFrame> scripts = const {}, Map<int, double>? rotors]) {
+    final nets = _Nets._(project, defs, states, scripts, rotors);
     for (final wire in project.wires) {
       nets._union(wire.a.key, wire.b.key);
     }
@@ -805,7 +817,39 @@ class _Nets {
     return labels.contains('N') ? 'N' : labels.first;
   }
 
-  Reading voltage(int deviceId, String a, String b) => _between(labelOf(deviceId, a), labelOf(deviceId, b));
+  /// The voltage between two terminals of a device, from the solved network: the real value, with the drops in
+  /// cables and sources. AC is given as its RMS (and the frequency carrying most of it), DC signed.
+  Reading voltage(int deviceId, String a, String b) {
+    final net = network;
+    final na = net.find('$deviceId:$a'), nb = net.find('$deviceId:$b');
+    if (na == null || nb == null) return Reading.zero;
+    return _reading(net.between(na, nb));
+  }
+
+  static Reading _reading(Map<double, Cx> parts) {
+    final dc = parts[0]?.re ?? 0;
+    var acSquares = 0.0, dominant = 0.0, largest = 0.0;
+    parts.forEach((hz, v) {
+      if (hz == 0) return;
+      final m = v.abs;
+      acSquares += m * m;
+      if (m > largest) {
+        largest = m;
+        dominant = hz;
+      }
+    });
+    final ac = math.sqrt(acSquares);
+    if (ac >= 1 && ac >= dc.abs()) return Reading((ac * 10).roundToDouble() / 10, 'ac', dominant);
+    if (dc.abs() >= 0.05) {
+      final rounded = (dc * 100).roundToDouble() / 100;
+      return Reading(rounded.abs(), 'dc', 0, rounded);
+    }
+    return Reading.zero;
+  }
+
+  /// The label-only voltage, kept for nets the network has no node for.
+  // ignore: unused_element
+  Reading _labelVoltage(int deviceId, String a, String b) => _between(labelOf(deviceId, a), labelOf(deviceId, b));
 
   Reading _between(String? a, String? b) {
     if (a == null || b == null || a == b || a == 'short' || b == 'short') return Reading.zero;
@@ -828,7 +872,9 @@ class _Nets {
     if (label == null || label == 'short' || label == 'N' || label == 'PE') return Reading.zero;
     final dc = dcVoltsOf(label);
     if (dc != null) return dc == 0 ? Reading.zero : Reading(dc, 'dc', 0, dc);
-    return Reading(_phaseVolts[label] ?? 230, 'ac', _hertzOf(label));
+    final node = network.find('$deviceId:$terminal');
+    if (node == null) return Reading.zero;
+    return _reading(network.between(node, Network.earth));
   }
 
   /// Pulls in from a share of the rated voltage. Above rating it still works, and warns.
@@ -882,4 +928,271 @@ class _Nets {
   if (pair != null && pair.length == 2) return (pair[0], pair[1]);
   if (def.terminals.any((t) => t.id == '$output.1')) return ('$output.1', '$output.2');
   return ('${output}A', '${output}B');
+}
+
+/// Turns a project into a [Network]: a node per terminal, wires as copper, closed contacts as contact resistance,
+/// loads, resistors and windings as impedances, and supplies as sources with an internal impedance.
+class _NetworkBuilder {
+  _NetworkBuilder(this.project, this.defs, this.states, this.scripts, this.nets, this.rotors);
+
+  final Map<int, double>? rotors;
+
+  final Project project;
+  final Map<String, DeviceDef> defs;
+  final Map<int, String> states;
+  final Map<int, ScriptFrame> scripts;
+  final _Nets nets;
+  final net = Network();
+
+  /// Copper resistivity in ohm mm² per metre (at 20 °C).
+  static const double copper = 0.0175;
+
+  /// A closed contact, a jumper, a clip-on link.
+  static const Impedance contact = Impedance(0.001);
+  static const Impedance link = Impedance(0.0002);
+
+  /// The mains as seen from the panel: about 5 kA of fault current on 230 V.
+  static const Impedance mains = Impedance(0.02, 0.04);
+
+  int _n(int device, String terminal) => net.node('$device:$terminal');
+
+  Network build() {
+    for (final wire in project.wires) {
+      final z = wire.isJumper ? link : Impedance(copper * _lengthM(wire) / (wire.gauge <= 0 ? 1.5 : wire.gauge));
+      net.addElement(_n(wire.a.deviceId, wire.a.terminal), _n(wire.b.deviceId, wire.b.terminal), z, 'w:${wire.id}');
+    }
+    for (final (a, b) in seatedLinks(project)) {
+      net.addElement(net.node(a), net.node(b), link, 's:$a');
+    }
+    for (final device in project.devices) {
+      final def = defs[device.defId]!;
+      final state = states[device.id];
+      if (state == kExploded) continue;
+      final id = device.id;
+      for (final c in def.contacts) {
+        if (c.closedIn.contains(state)) net.addElement(_n(id, c.a), _n(id, c.b), contact, 'p:$id:${c.a}');
+      }
+      if (def.kind == 'plc') {
+        final bits = plcBits(state);
+        for (final name in def.plcOutputs) {
+          final (a, b) = plcOutputTerminals(def, name);
+          if (bits.contains(name)) net.addElement(_n(id, a), _n(id, b), contact, 'p:$id:$name');
+        }
+      }
+      final frame = scripts[id];
+      if (frame != null) {
+        for (final (a, b) in frame.closed) {
+          net.addElement(_n(id, a), _n(id, b), contact, 'p:$id:$a-$b');
+        }
+        for (final (i, out) in frame.outputs.indexed) {
+          _scriptOutput(id, i, out);
+        }
+      }
+      _loads(device, def);
+      _sources(device, def, state);
+    }
+    return net;
+  }
+
+  /// A wire's length: its route if it has one, otherwise the distance along the axes between its terminals.
+  double _lengthM(Wire wire) {
+    final length = wire.lengthM;
+    if (length != null && length > 0) return length;
+    final a = _point(wire.a), b = _point(wire.b);
+    if (a == null || b == null) return 0.5;
+    final points = [a, for (final p in wire.points ?? const <WirePoint>[]) (p.x, p.y), b];
+    var px = 0.0;
+    for (var i = 1; i < points.length; i++) {
+      px += (points[i].$1 - points[i - 1].$1).abs() + (points[i].$2 - points[i - 1].$2).abs();
+    }
+    return math.max(px / DeviceDef.pxPerMm / 1000, 0.05);
+  }
+
+  (double, double)? _point(TerminalRef ref) {
+    final device = project.devices.where((d) => d.id == ref.deviceId).firstOrNull;
+    if (device == null) return null;
+    final def = defs[device.defId]!;
+    final terminal = def.terminals.where((t) => t.id == ref.terminal).firstOrNull;
+    if (terminal == null) return null;
+    final scale = device.number('scale', 1);
+    return (device.x + terminal.x * def.width * scale, device.y + terminal.y * def.height * scale);
+  }
+
+  void _loads(PlacedDevice device, DeviceDef def) {
+    final id = device.id;
+    final rated = def.coil ?? def.load ?? def.input;
+    if (rated != null && def.kind != 'resistor') {
+      net.addElement(_n(id, rated.a), _n(id, rated.b), Impedance(def.impedance(device, rated)), 'l:$id:0');
+    }
+    switch (def.kind) {
+      case 'resistor':
+        final ohms = math.max(device.number('resistance', def.resistance), 1e-3);
+        final (a, b) = def.resistorTerminals;
+        net.addElement(_n(id, a), _n(id, b), Impedance(ohms), 'l:$id:0');
+      case 'potentiometer':
+        final ohms = math.max(device.number('resistance', def.resistance), 1e-3);
+        final position = (device.number('position', 50) / 100).clamp(0.0, 1.0);
+        net.addElement(_n(id, 'Z1'), _n(id, 'Signal'), Impedance(math.max(ohms * position, ohms * 1e-4)), 'l:$id:0');
+        net.addElement(_n(id, 'Signal'), _n(id, 'Z2'), Impedance(math.max(ohms * (1 - position), ohms * 1e-4)), 'l:$id:1');
+      case 'motor3':
+        final motor = InductionMotor.of(device, def);
+        final running = nets.motorState(id);
+        final slip = motor.slipFor(running.state, running.singlePhasing, rotors?[id], _supplyHertz(id));
+        for (final (k, (a, b)) in const [('U1', 'U2'), ('V1', 'V2'), ('W1', 'W2')].indexed) {
+          // Stator, then the air gap: the magnetising branch beside the rotor, whose resistance grows as slip falls.
+          final gap = net.node('$id:~gap$k');
+          net.addElement(_n(id, a), gap, motor.stator, 'm:$id:$k:s');
+          net.addElement(gap, _n(id, b), motor.magnetising, 'm:$id:$k:m');
+          net.addElement(gap, _n(id, b), motor.rotor(slip), 'm:$id:$k:r:$slip');
+        }
+    }
+  }
+
+  /// The frequency feeding a motor's U1, from its label (mains, or a drive's own lines).
+  double _supplyHertz(int id) {
+    final label = nets.labelOf(id, 'U1');
+    if (label == null || !label.startsWith('L')) return 50;
+    return nets._hertzOf(label);
+  }
+
+  void _sources(PlacedDevice device, DeviceDef def, String? state) {
+    final id = device.id;
+    if (def.outputs.isEmpty) return;
+    if (def.kind == 'psu' && state != 'on') return;
+    if (def.isBattery && device.data['mounted_on'] != null) return;
+    double? holder;
+    if (def.batterySlots != null) {
+      holder = batteryHolderVolts(project, defs, device);
+      if (holder == 0) return;
+    }
+    final byLabel = <String, List<String>>{};
+    def.outputs.forEach((terminal, label) => byLabel.putIfAbsent(label, () => []).add(terminal));
+    // Terminals that share a label (DC+1 and DC+2) are joined inside the device.
+    byLabel.forEach((_, terminals) {
+      for (var i = 1; i < terminals.length; i++) {
+        net.addElement(_n(id, terminals[0]), _n(id, terminals[i]), link, 'i:$id:${terminals[i]}');
+      }
+    });
+    final positive = byLabel['DC+']?.first, negative = byLabel['DC-']?.first;
+    if (positive != null && negative != null) {
+      var volts = holder ?? (def.isAdjustable ? device.number('voltage', def.dcVolts) : def.dcVolts);
+      if (volts == 0) return;
+      // Cells have a few tenths of an ohm each; electronic supplies far less.
+      final internal = def.isBattery ? 0.15 : (holder != null ? 0.15 * def.batterySlots!.length : 0.02);
+      net.addSource(_n(id, positive), _n(id, negative), Cx(volts), 0, Impedance(internal), 'dc:$id');
+      return;
+    }
+    final neutral = byLabel['N']?.first;
+    final reference = neutral == null ? Network.earth : _n(id, neutral);
+    // The supply's neutral (and earth) are bonded to earth at the source, as in a TN system.
+    if (neutral != null) net.addElement(_n(id, neutral), Network.earth, contact, 'b:$id:N');
+    final pe = byLabel['PE']?.first;
+    if (pe != null) net.addElement(_n(id, pe), Network.earth, contact, 'b:$id:PE');
+    final lines = [for (final l in const ['L1', 'L2', 'L3']) if (byLabel.containsKey(l)) l];
+    final threePhase = lines.length == 3;
+    final phase = def.isAdjustable ? device.number('voltage', 230) : (threePhase ? 400 / math.sqrt(3) : 230.0);
+    final hertz = def.isAdjustable ? device.number('frequency', 50) : 50.0;
+    for (final line in lines) {
+      final angle = switch (line) { 'L2' => -120.0, 'L3' => 120.0, _ => 0.0 };
+      net.addSource(_n(id, byLabel[line]!.first), reference, Cx.polar(phase, angle), hertz, mains, 'ac:$id:$line');
+    }
+  }
+
+  /// A programmed device's output: DC between its first two terminals, or AC on one line, line and neutral, or three
+  /// lines (with an optional neutral) whose order sets the rotation.
+  void _scriptOutput(int id, int index, ScriptOutput out) {
+    final t = out.terminals;
+    if (out.volts == 0 || t.isEmpty) return;
+    if (out.hertz <= 0) {
+      final minus = t.length > 1 ? _n(id, t[1]) : Network.earth;
+      net.addSource(_n(id, t[0]), minus, Cx(out.volts), 0, const Impedance(0.02), 'so:$id:$index');
+      return;
+    }
+    if (t.length >= 3) {
+      final star = t.length >= 4 ? _n(id, t[3]) : net.node('$id:~star$index');
+      final phase = out.volts.abs() / math.sqrt(3);
+      for (var i = 0; i < 3; i++) {
+        net.addSource(_n(id, t[i]), star, Cx.polar(phase, -120.0 * i), out.hertz, const Impedance(0.05, 0.05), 'so:$id:$index:$i');
+      }
+      return;
+    }
+    final back = t.length == 2 ? _n(id, t[1]) : Network.earth;
+    net.addSource(_n(id, t[0]), back, Cx(out.volts.abs()), out.hertz, const Impedance(0.05, 0.05), 'so:$id:$index');
+  }
+}
+
+/// A three-phase induction motor as its per-phase equivalent circuit, scaled to its rating.
+///
+/// Each winding is R1 + jX1 in series with the air gap, where the magnetising reactance Xm sits beside the rotor
+/// branch R2/s + jX2. The per-unit values are typical of small industrial motors: about 5 times rated current and
+/// 1.7 times rated torque at standstill, rated current at 6 % slip with a power factor near 0.87. The windings are
+/// rated for 400 V, so the motor runs in delta on a 400 V supply and in star (at a third of the power) on the same.
+class InductionMotor {
+  InductionMotor._(this.base);
+
+  factory InductionMotor.of(PlacedDevice device, DeviceDef def) {
+    final power = device.number('power_w', def.ratedPower ?? 2200);
+    // Rated winding current at efficiency and power factor 0.85, and the base impedance it gives on 400 V.
+    final phaseAmps = power / (3 * 400 * 0.85 * 0.85);
+    // Scaled so the motor draws exactly its rated current at rated slip.
+    return InductionMotor._(400 / phaseAmps / _ratedImpedancePu);
+  }
+
+  static const double r1 = 0.04, x1 = 0.09, x2 = 0.09, xm = 2.5, r2 = 0.06;
+
+  /// Rated slip: where the rotor branch's resistance R2/s is 1 per unit.
+  static const double ratedSlip = r2;
+
+  /// Base impedance per winding, in ohms.
+  final double base;
+
+  Impedance get stator => Impedance(r1 * base, x1 * base);
+  Impedance get magnetising => Impedance(0, xm * base);
+  Impedance rotor(double slip) => Impedance(r2 * base / _clampSlip(slip), x2 * base);
+
+  static double _clampSlip(double s) => s.abs() < 1e-3 ? (s < 0 ? -1e-3 : 1e-3) : s;
+
+  /// The air-gap power of one winding at rated slip on 400 V, in watts: the reference for torque per unit.
+  double get ratedAirGapPerWinding {
+    final i2 = 400 / base * _rotorCurrentPu(ratedSlip);
+    return i2 * i2 * r2 * base / ratedSlip;
+  }
+
+  /// The slip to use: from the rotor's speed when known, otherwise rated slip for a motor with three phases (the
+  /// steady state) and a standstill for one missing a phase, which cannot start.
+  double slipFor(String state, bool singlePhasing, double? speed, double hertz) {
+    final direction = state == 'run_fwd' ? 1.0 : (state == 'run_rev' ? -1.0 : 0.0);
+    final sync = hertz / 50;
+    if (speed == null) {
+      if (singlePhasing || direction == 0) return 1;
+      return ratedSlip;
+    }
+    if (direction == 0 || sync <= 0) {
+      // A pulsating field (one phase missing) drives a turning rotor along at its own speed, and a still one not at all.
+      return speed.abs() < 0.01 ? 1 : math.max(ratedSlip, 1 - speed.abs());
+    }
+    return (direction * sync - speed) / (direction * sync);
+  }
+
+  /// Torque at slip [s] on rated voltage, per unit of rated torque. Positive drives the rotor along the field.
+  static double torquePu(double s) {
+    final i2 = _rotorCurrentPu(s);
+    final rated = _rotorCurrentPu(ratedSlip);
+    return i2 * i2 * (r2 / _clampSlip(s)) / (rated * rated * (r2 / ratedSlip));
+  }
+
+  static double get _ratedImpedancePu => _impedancePu(ratedSlip).abs;
+
+  static Cx _impedancePu(double s) {
+    final rotorBranch = Cx(r2 / _clampSlip(s), x2);
+    final gap = const Cx(1) / (const Cx(1) / rotorBranch + const Cx(1) / const Cx(0, xm));
+    return const Cx(r1, x1) + gap;
+  }
+
+  /// Rotor current per unit of voltage over base impedance: 1 V across impedances of r1, x1 ... ohms.
+  static double _rotorCurrentPu(double s) {
+    final i1 = const Cx(1) / _impedancePu(s);
+    final gapVoltage = const Cx(1) - i1 * const Cx(r1, x1);
+    return (gapVoltage / Cx(r2 / _clampSlip(s), x2)).abs;
+  }
 }

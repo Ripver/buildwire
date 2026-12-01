@@ -220,7 +220,7 @@ void main() {
     run(sim, 8);
     expect(sim.states[ss], 'jalan');
     expect(sim.states[motor], 'run_fwd');
-    expect(sim.result.probe!(motor, 'U1', 'V1').volts, 400, reason: 'bypassed to the mains');
+    expect(sim.result.probe!(motor, 'U1', 'V1').volts, closeTo(400, 1), reason: 'bypassed to the mains');
     expect(sim.result.fault, SimFault.none);
   });
 

@@ -59,7 +59,7 @@ class WirePoint {
 }
 
 class Wire {
-  Wire({required this.id, required this.a, required this.b, this.color = defaultColor, this.isJumper = false, this.gauge = 1.5, this.number = '', this.points});
+  Wire({required this.id, required this.a, required this.b, this.color = defaultColor, this.isJumper = false, this.gauge = 1.5, this.number = '', this.points, this.lengthM});
 
   static const int defaultColor = 0xFF3F4750;
   static const int jumperColor = 0xFFB45309;
@@ -77,6 +77,10 @@ class Wire {
   /// Manual route between the terminals. Null means routed automatically.
   List<WirePoint>? points;
 
+  /// The real length of the cable in metres, for a run longer than the drawing shows (to a motor across the plant).
+  /// Null means the length drawn on the canvas.
+  double? lengthM;
+
   bool touches(int deviceId) => a.deviceId == deviceId || b.deviceId == deviceId;
 
   bool connects(TerminalRef first, TerminalRef second) => (a == first && b == second) || (a == second && b == first);
@@ -90,6 +94,7 @@ class Wire {
         'gauge': gauge,
         if (number.isNotEmpty) 'number': number,
         if (points != null) 'points': [for (final point in points!) point.toJson()],
+        if (lengthM != null) 'length': lengthM,
       };
 
   factory Wire.fromJson(Map<String, dynamic> json) => Wire(
@@ -103,6 +108,7 @@ class Wire {
         points: (json['points'] as List<dynamic>?)
             ?.map((point) => WirePoint(((point as List<dynamic>)[0] as num).toDouble(), (point[1] as num).toDouble()))
             .toList(),
+        lengthM: (json['length'] as num?)?.toDouble(),
       );
 }
 

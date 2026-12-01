@@ -216,7 +216,7 @@ selain itu:
     sim.tick();
     expect(sim.states[motor], 'run_fwd');
     final reading = sim.result.probe!(motor, 'U1', 'V1');
-    expect(reading.volts, 200);
+    expect(reading.volts, closeTo(200, 0.5));
     expect(reading.hertz, 25);
     expect(sim.result.at(TerminalRef(vfd, 'U')), 'L1', reason: 'the screen colours drive lines like mains phases');
 

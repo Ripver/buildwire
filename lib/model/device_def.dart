@@ -148,6 +148,15 @@ class DeviceDef {
   double get defaultTime => (behavior['default_time_s'] as num?)?.toDouble() ?? 3;
   bool get isTimer => kind == 'timer_on' || kind == 'timer_off';
 
+  /// A resistor's value in ohms (the placed device may override it with `resistance`).
+  double get resistance => (behavior['ohms'] as num?)?.toDouble() ?? 1000;
+
+  /// A resistor's power rating in watts.
+  double get powerRating => (behavior['watts'] as num?)?.toDouble() ?? 0.25;
+
+  /// The two terminals of a resistor.
+  (String, String) get resistorTerminals => terminals.length >= 2 ? (terminals[0].id, terminals[1].id) : ('A', 'B');
+
   /// Driven by a Sakti program (behavior['script'], or the placed device's own `script`).
   bool get isProgrammed => kind == 'script';
 

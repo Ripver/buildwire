@@ -82,9 +82,11 @@ void main() {
     final c = Circuit();
     final psus = supplies(c, [12, 24]);
     final lamp = c.add('piloto_led_verde_24vdc');
+    // Separate supplies only share a 0 V when it is wired; then the lamp sits between +24 V and +12 V.
+    c.wire(psus[12]!, 'DC-1', psus[24]!, 'DC-1');
     c.wire(psus[24]!, 'DC+1', lamp, 'X1');
     c.wire(lamp, 'X2', psus[12]!, 'DC+1');
-    expect(solve(c).measures[lamp]!.volts, closeTo(12, 0.01));
+    expect(solve(c).measures[lamp]!.volts, closeTo(12, 0.05));
   });
 
   test('a DC motor turns the way its polarity says, at a speed set by its voltage, and stops when starved', () {
@@ -94,12 +96,12 @@ void main() {
     c.wire(g, '-', m, 'A2');
     var result = solve(c);
     expect(result.states[m], 'run_fwd');
-    expect(result.measures[m]!.volts, closeTo(24, 0.01));
+    expect(result.measures[m]!.volts, closeTo(24, 0.1), reason: 'a little below 24 V: the supply and wires drop some');
     expect(result.measures[m]!.amps, closeTo(60 / 24, 0.05), reason: '60 W at 24 V');
     c.device(g).data['voltage'] = 12.0;
     result = solve(c);
     expect(result.states[m], 'run_fwd');
-    expect(result.measures[m]!.volts, closeTo(12, 0.01));
+    expect(result.measures[m]!.volts, closeTo(12, 0.1));
     c.device(g).data['voltage'] = 3.0;
     expect(solve(c).states[m], 'stopped', reason: 'below a quarter of its rating it cannot turn');
     c.device(g).data['voltage'] = 24.0;
@@ -247,6 +249,6 @@ void main() {
     g1.data['voltage'] = 12.0;
     final slower = sim.solve(project, states);
     expect(slower.states[m1], 'run_rev', reason: 'the relays run from their own 24 V supply');
-    expect(slower.measures[m1]!.volts, closeTo(12, 0.01));
+    expect(slower.measures[m1]!.volts, closeTo(12, 0.1));
   });
 }
