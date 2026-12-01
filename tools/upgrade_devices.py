@@ -833,6 +833,44 @@ def low_voltage_devices(by_id):
     return made
 
 
+def resistor_devices(by_id):
+    """The resistor and potentiometers become what they are: an adjustable resistance, and a divider with a wiper."""
+    group = "Resistor dan potensiometer"
+    out = []
+    resistor = by_id.get("resistor_6_6kohm")
+    if resistor:
+        resistor["name"] = resistor["name_id"] = "Resistor"
+        resistor["group"] = group
+        resistor["behavior"] = {
+            "kind": "resistor",
+            "ohms": 6600,
+            "watts": 0.25,
+            "drawn": "resistor",
+            "controls": [
+                {"key": "resistance", "label": "Resistansi", "unit": "\u03a9", "min": 1, "max": 10000000, "default": 6600, "live": True, "scale": "log", "series": "E12"},
+                {"key": "watts_rating", "label": "Rating daya", "unit": "W", "min": 0.125, "max": 10, "default": 0.25, "scale": "log", "series": "power"},
+            ],
+        }
+        out.append(resistor)
+    for pid, ohms in (("potenciometro_lineal_10kohm_2w", 10000), ("potenciometro_lineal_5kohm_2w", 5000)):
+        pot = by_id.get(pid)
+        if not pot:
+            continue
+        pot["group"] = group
+        pot["behavior"] = {
+            "kind": "potentiometer",
+            "ohms": ohms,
+            "watts": 2,
+            "controls": [
+                {"key": "position", "label": "Posisi wiper", "unit": "%", "min": 0, "max": 100, "default": 50, "live": True},
+            ],
+            # The dial on the photo: 0 at bottom left to 10 at bottom right. Turning it moves the wiper.
+            "knob": {"cx": 0.5, "cy": 0.5, "r": 0.23, "min": 0, "max": 100, "control": "position"},
+        }
+        out.append(pot)
+    return out
+
+
 def main():
     index = json.loads(INDEX.read_text(encoding="utf-8"))
     by_id = {dev["id"]: dev for dev in index}
@@ -840,6 +878,7 @@ def main():
     index = [dev for dev in index if dev["id"] not in {a["id"] for a in added}] + added
     by_id = {dev["id"]: dev for dev in index}
     low = low_voltage_devices(by_id)
+    resistor_devices(by_id)
     index = [dev for dev in index if dev["id"] not in {d["id"] for d in low}] + low
     groups = extracted_groups()
     kept, removed = [], []

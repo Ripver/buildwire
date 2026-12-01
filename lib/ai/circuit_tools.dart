@@ -930,6 +930,7 @@ class CircuitTools {
         WarningCode.wrongSupply => 'jenis sumber salah (AC/DC)',
         WarningCode.undervoltage => 'tegangan kurang',
         WarningCode.singlePhasing => 'motor kehilangan fasa',
+        WarningCode.overpower => 'resistor kelebihan daya',
         WarningCode.motorUnconnected => 'motor belum tersambung lengkap',
         WarningCode.motorNoEarth => 'motor tanpa PE',
         WarningCode.wrongFrequency => 'frekuensi salah',

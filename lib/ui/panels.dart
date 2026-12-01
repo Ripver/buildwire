@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
@@ -65,6 +67,40 @@ const Map<String, String> kStateNames = {
 };
 
 /// A control value with a slider and readout. Live controls also work during simulation.
+/// A value with an SI prefix: 6.6 k, 220, 1.5 M, 0.25.
+String siValue(double v) {
+  String trim(double x) => _trimZeros(x >= 100 ? x.toStringAsFixed(0) : (x >= 10 ? x.toStringAsFixed(1) : x.toStringAsFixed(2)));
+  if (v >= 1e6) return '${trim(v / 1e6)} M';
+  if (v >= 1e3) return '${trim(v / 1e3)} k';
+  return '${trim(v)} ';
+}
+
+/// Reads a typed value: "4k7", "4.7k", "4,7 k", "220", "1M", "0.25".
+double? parseSiValue(String text) {
+  final t = text.trim().replaceAll(',', '.').replaceAll(RegExp(r'\s|Ω|ohm|W', caseSensitive: false), '');
+  final m = RegExp(r'^(\d*\.?\d*)([kKmMrR]?)(\d*)$').firstMatch(t);
+  if (m == null) return null;
+  final prefix = m.group(2)!;
+  // 4k7 is 4.7k: the prefix stands where the decimal point would be.
+  final number = double.tryParse(m.group(3)!.isEmpty ? m.group(1)! : '${m.group(1)}.${m.group(3)}');
+  if (number == null) return null;
+  return switch (prefix) { 'k' || 'K' => number * 1e3, 'M' => number * 1e6, 'm' => number * 1e-3, _ => number };
+}
+
+/// The nearest preferred value: the E12 series (1.0, 1.2, 1.5 ... 8.2 in every decade) or common power ratings.
+double snapToSeries(double v, String? series) {
+  if (series == null || v <= 0) return v;
+  if (series == 'power') {
+    const ratings = [0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
+    return ratings.reduce((a, b) => (math.log(a) - math.log(v)).abs() <= (math.log(b) - math.log(v)).abs() ? a : b);
+  }
+  const e12 = [1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2, 10.0];
+  final decade = math.pow(10, (math.log(v) / math.ln10).floor()).toDouble();
+  final m = v / decade;
+  final best = e12.reduce((a, b) => (math.log(a) - math.log(m)).abs() <= (math.log(b) - math.log(m)).abs() ? a : b);
+  return double.parse((best * decade).toStringAsPrecision(3));
+}
+
 class ControlSlider extends StatelessWidget {
   const ControlSlider({super.key, required this.app, required this.device, required this.control});
 
@@ -72,11 +108,43 @@ class ControlSlider extends StatelessWidget {
   final PlacedDevice device;
   final ControlDef control;
 
+  Future<void> _type(BuildContext context, double current) async {
+    final field = TextEditingController(text: siValue(current).trim());
+    final value = await showDialog<double>(
+      context: context,
+      builder: (context) {
+        void submit() => Navigator.pop(context, parseSiValue(field.text));
+        return AlertDialog(
+          title: Text(control.label),
+          content: TextField(
+            key: ValueKey('control-${control.key}-text'),
+            controller: field,
+            autofocus: true,
+            decoration: InputDecoration(suffixText: control.unit, helperText: 'Contoh: 220, 4k7, 1M'),
+            onSubmitted: (_) => submit(),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('Batal')),
+            FilledButton(onPressed: submit, child: const Text('Pakai')),
+          ],
+        );
+      },
+    );
+    if (value == null) return;
+    app.beginControlEdit();
+    app.setControl(device, control.key, value.clamp(control.min, control.max).toDouble());
+    app.endControlEdit();
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
-    final value = device.number(control.key, control.fallback).clamp(control.min, control.max);
+    final value = device.number(control.key, control.fallback).clamp(control.min, control.max).toDouble();
     final enabled = !app.running || control.live;
+    final log = control.logScale && control.min > 0;
+    double toSlider(double v) => log ? math.log(v) / math.ln10 : v;
+    double fromSlider(double x) => log ? snapToSeries(math.pow(10, x).toDouble(), control.series) : x.roundToDouble();
+    final shown = log ? '${siValue(value)}${control.unit}' : '${value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed(1)} ${control.unit}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Column(
@@ -85,7 +153,17 @@ class ControlSlider extends StatelessWidget {
           Row(
             children: [
               Expanded(child: Text(control.label, style: uiText(12, tokens.textMuted, weight: 600))),
-              Text('${value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed(1)} ${control.unit}', style: uiText(13, tokens.text, weight: 600)),
+              if (log && enabled)
+                InkWell(
+                  key: ValueKey('control-${control.key}-value'),
+                  onTap: () => _type(context, value),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Text(shown, style: uiText(13, tokens.accent, weight: 600).copyWith(decoration: TextDecoration.underline)),
+                  ),
+                )
+              else
+                Text(shown, style: uiText(13, tokens.text, weight: 600)),
             ],
           ),
           SliderTheme(
@@ -94,11 +172,11 @@ class ControlSlider extends StatelessWidget {
               padding: const EdgeInsets.symmetric(vertical: 6),
               child: Slider(
                 key: ValueKey('control-${control.key}'),
-                value: value,
-                min: control.min,
-                max: control.max,
+                value: toSlider(value),
+                min: toSlider(control.min),
+                max: toSlider(control.max),
                 onChangeStart: enabled ? (_) => app.beginControlEdit() : null,
-                onChanged: enabled ? (next) => app.setControl(device, control.key, next.roundToDouble()) : null,
+                onChanged: enabled ? (next) => app.setControl(device, control.key, fromSlider(next)) : null,
                 onChangeEnd: enabled ? (_) => app.endControlEdit() : null,
               ),
             ),
@@ -149,9 +227,9 @@ class LiveInspector extends StatelessWidget {
         info('Tag', device.tag),
         info('Kondisi', remaining == null ? (kStateNames[base] ?? base) : '${kStateNames[base] ?? base} (${remaining.toStringAsFixed(1).replaceAll('.', ',')} dtk)'),
         info('Tegangan', '${measure.volts.toStringAsFixed(1)} V'),
-        info('Arus', '${measure.amps.toStringAsFixed(3)} A'),
+        info('Arus', measure.amps > 0 && measure.amps < 1 ? '${(measure.amps * 1000).toStringAsFixed(1)} mA' : '${measure.amps.toStringAsFixed(3)} A'),
         info('Frekuensi', '${measure.hertz.toStringAsFixed(1)} Hz'),
-        info('Daya', '${(measure.watts / 1000).toStringAsFixed(3)} kW'),
+        info('Daya', measure.watts.abs() < 1000 ? '${measure.watts.toStringAsFixed(measure.watts.abs() < 10 ? 2 : 1)} W' : '${(measure.watts / 1000).toStringAsFixed(3)} kW'),
         if (def.rotor != null) info('Putaran', '${(app.rotorSpeed(device) * 100).toStringAsFixed(0)} %'),
         if (def.thermal != null) info('Panas trip', '${(heat * 100).toStringAsFixed(0)} %'),
         if (app.damageOf(device) > 0 && base != 'exploded') info('Kerusakan', '${(app.damageOf(device) * 100).toStringAsFixed(0)} % menuju meledak'),
@@ -1106,6 +1184,7 @@ const Map<WarningCode, String> kWarningText = {
   WarningCode.motorUnconnected: 'Terminal motor belum dijumper star atau delta.',
   WarningCode.motorNoEarth: 'Motor berjalan tanpa arde (PE).',
   WarningCode.wrongFrequency: 'Frekuensi di luar 45–65 Hz. Kumparan atau motor bisa panas lalu meledak.',
+  WarningCode.overpower: 'Daya melebihi rating resistor. Lebih dari 1,5 kali rating, resistor terbakar.',
 };
 
 class _SimulationSummary extends StatelessWidget {
@@ -1191,3 +1270,6 @@ class _Legend extends StatelessWidget {
         ),
       );
 }
+
+/// 6.60 to 6.6, 2.00 to 2; whole numbers such as 220 are left alone.
+String _trimZeros(String s) => s.contains('.') ? s.replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '') : s;

@@ -37,7 +37,7 @@ class ContactDef {
 
 /// A value people can change on a placed device.
 class ControlDef {
-  const ControlDef(this.key, this.label, this.unit, this.min, this.max, this.fallback, this.live);
+  const ControlDef(this.key, this.label, this.unit, this.min, this.max, this.fallback, this.live, {this.logScale = false, this.series});
 
   final String key;
   final String label;
@@ -49,6 +49,12 @@ class ControlDef {
   /// Can be changed while the simulation runs.
   final bool live;
 
+  /// A slider over decades (1, 10, 100 ...) rather than a straight line: for values spanning a wide range.
+  final bool logScale;
+
+  /// The preferred values it snaps to: 'E12' for resistors, 'power' for power ratings.
+  final String? series;
+
   factory ControlDef.fromJson(Map<String, dynamic> json) => ControlDef(
         json['key'] as String,
         json['label'] as String,
@@ -57,6 +63,8 @@ class ControlDef {
         (json['max'] as num).toDouble(),
         (json['default'] as num).toDouble(),
         json['live'] as bool? ?? false,
+        logScale: json['scale'] == 'log',
+        series: json['series'] as String?,
       );
 }
 

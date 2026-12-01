@@ -9,10 +9,10 @@ import 'script_frame.dart';
 
 enum SimFault { none, shortCircuitTripped, shortCircuitUnprotected, unstable }
 
-enum WarningCode { overvoltage, wrongSupply, undervoltage, singlePhasing, motorUnconnected, motorNoEarth, wrongFrequency }
+enum WarningCode { overvoltage, wrongSupply, undervoltage, singlePhasing, motorUnconnected, motorNoEarth, wrongFrequency, overpower }
 
 /// Why a device is being destroyed.
-enum DamageCause { overvoltage, wrongSupply, lowFrequency, highFrequency, lockedRotor, shortCircuit }
+enum DamageCause { overvoltage, wrongSupply, lowFrequency, highFrequency, lockedRotor, shortCircuit, overpower }
 
 /// A device pushed past its rating. Held there continuously, it fails and explodes after [seconds].
 class Stress {
@@ -249,6 +249,10 @@ class Solver {
   String _nextState(PlacedDevice device, DeviceDef def, String state, _Nets nets, PlcInputs plc, ScriptFrame? frame) {
     if (state == kExploded) return state;
     switch (def.kind) {
+      case 'resistor' || 'potentiometer':
+        // Shown warm while it carries current.
+        final (a, b) = def.kind == 'resistor' ? def.resistorTerminals : ('Z1', 'Z2');
+        return nets.voltage(device.id, a, b).volts >= 0.5 ? 'on' : 'off';
       case 'script':
         // A programmed device's state is whatever its program decided for this step.
         return frame?.state ?? state;
@@ -304,6 +308,11 @@ class Solver {
     final rated = def.coil ?? def.load ?? def.input;
     if (rated != null) return nets.voltage(device.id, rated.a, rated.b);
     if (def.kind == 'motor3') return nets.voltage(device.id, 'U1', 'V1');
+    if (def.kind == 'resistor') {
+      final (a, b) = def.resistorTerminals;
+      return nets.voltage(device.id, a, b);
+    }
+    if (def.kind == 'potentiometer') return nets.voltage(device.id, 'Z1', 'Z2');
     for (final terminal in [...def.contacts.map((c) => c.a), ...def.outputs.keys]) {
       final reading = nets.toNeutral(device.id, terminal);
       if (reading.volts > 0) return reading;
@@ -346,6 +355,17 @@ class Solver {
           warnings.add(SimWarning(device.id, WarningCode.overvoltage));
         } else if (reading.volts > 0 && reading.volts < rated.volts * 0.85) {
           warnings.add(SimWarning(device.id, WarningCode.undervoltage));
+        }
+      }
+      if (def.kind == 'resistor' || def.kind == 'potentiometer') {
+        // A resistor turns its current into heat. Past its rating it runs hot; well past it, it burns out, sooner
+        // the harder it is pushed.
+        final watts = flow.loadWatts[device.id] ?? 0;
+        final rating = device.number('watts_rating', def.powerRating);
+        if (watts > rating) warnings.add(SimWarning(device.id, WarningCode.overpower));
+        if (watts > rating * 1.5) {
+          final ratio = watts / rating;
+          strain(device.id, Stress((30 / (ratio * ratio)).clamp(0.3, 30.0), DamageCause.overpower, volts: watts, rated: rating));
         }
       }
       if (def.kind == 'motor3') {

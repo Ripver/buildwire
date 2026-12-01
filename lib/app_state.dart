@@ -2386,6 +2386,7 @@ class AppState extends ChangeNotifier {
       DamageCause.highFrequency => 'frekuensi ${n(stress.hertz)} Hz terlalu tinggi, kepanasan atau putaran lebih',
       DamageCause.lockedRotor => 'motor macet karena kehilangan fasa terlalu lama tanpa overload yang memutus',
       DamageCause.shortCircuit => 'korsleting tanpa pengaman',
+      DamageCause.overpower => 'daya ${n(stress.volts)} W jauh di atas rating ${n(stress.rated)} W, terbakar',
     };
   }
 

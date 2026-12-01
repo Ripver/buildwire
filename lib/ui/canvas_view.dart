@@ -330,7 +330,9 @@ class _DeviceViewState extends State<_DeviceView> {
                   app.stateOf(device) == 'exploded',
                   def.batterySlots != null
                       ? _batteryHolder(app, device, def, width, height)
-                      : def.isCustom
+                      : def.behavior['drawn'] == 'resistor'
+                          ? DeviceArt(def: def, state: app.stateOf(device), width: width, height: height, ohms: device.number('resistance', def.resistance))
+                          : def.isCustom
                           ? _customArt(app, device, def, width, height)
                           : def.isRaster
                           ? Image.asset(_artFor(app, device, def), fit: BoxFit.fill, width: width, height: height, gaplessPlayback: true)
@@ -1419,6 +1421,9 @@ class _KnobView extends StatelessWidget {
     final size = Size(def.width * app.zoom, def.height * app.zoom);
     final min = (knob['min'] as num).toDouble(), max = (knob['max'] as num).toDouble();
     final log = knob['log'] == true;
+    // A knob may turn one of the device's controls (a potentiometer's wiper) instead of a timer's time.
+    final control = knob['control'] as String?;
+    if (control != null) return _controlKnob(def, knob, control, origin, size, min, max);
     final seconds = app.timeOf(device).clamp(min, max);
     double fractionOf(double s) => log ? (math.log(s) - math.log(min)) / (math.log(max) - math.log(min)) : (s - min) / (max - min);
     double secondsOf(double f) => log ? math.exp(math.log(min) + f * (math.log(max) - math.log(min))) : min + f * (max - min);
@@ -1443,6 +1448,40 @@ class _KnobView extends StatelessWidget {
                 label: text,
                 onTurn: (f) => app.turnTimerKnob(device, secondsOf(f)),
                 onDone: () => app.turnTimerKnob(device, app.timeOf(device), done: true),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+extension on _KnobView {
+  Widget _controlKnob(DeviceDef def, Map<String, dynamic> knob, String key, Offset origin, Size size, double min, double max) {
+    final fallback = def.controls.where((c) => c.key == key).firstOrNull?.fallback ?? min;
+    final value = device.number(key, fallback).clamp(min, max).toDouble();
+    final centre = Offset((knob['cx'] as num) * size.width, (knob['cy'] as num) * size.height);
+    final radius = (knob['r'] as num) * size.width;
+    final fraction = (value - min) / (max - min);
+    final text = '${value.round()} %';
+    return Positioned(
+      left: origin.dx,
+      top: origin.dy,
+      width: size.width,
+      height: size.height,
+      child: Stack(
+        children: [
+          Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: _DialPointerPainter(centre, radius, fraction, const Color(0xFFF2F4F5))))),
+          if (app.running)
+            Positioned.fromRect(
+              rect: Rect.fromCircle(center: centre, radius: radius),
+              child: _DialHandle(
+                key: ValueKey('knob-${device.tag}'),
+                fraction: fraction,
+                tooltip: 'Posisi $text. Seret naik/turun atau scroll.',
+                label: text,
+                onTurn: (f) => app.setControl(device, key, (min + f * (max - min)).roundToDouble()),
+                onDone: () {},
               ),
             ),
         ],
