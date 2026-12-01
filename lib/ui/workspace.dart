@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'analysis_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -384,6 +385,7 @@ class _Toolbar extends StatelessWidget {
         ]),
         menu('Alat', [
           item('Buka SCADA', () => showScada(context, app), key: const ValueKey('open-scada')),
+          item('Analisis instalasi', app.project.isEmpty ? null : () => showAnalysis(context, app), key: const ValueKey('open-analysis')),
           item('Rapikan semua kabel', editing ? app.resetAllRoutes : null),
           item('Tata letak otomatis', editing && app.project.devices.length > 1 ? app.autoArrange : null, key: const ValueKey('auto-arrange')),
         ]),

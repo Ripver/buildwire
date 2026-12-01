@@ -882,7 +882,7 @@ def protection(dev):
     behavior = dev["behavior"]
     name = dev.get("name", "")
     if group == "MCB":
-        m = re.search(r"(?<![A-Za-z0-9])([BCD])(\d{1,3})(?![0-9])", name)
+        m = re.search(r"(?<![A-Za-z0-9])([BCD])(\d{1,3})(?![0-9A-Za-z])", name)
         curve = m.group(1) if m else dev["ratings"].get("curve", "C")
         if m:
             dev["ratings"]["rated_current_a"] = float(m.group(2))

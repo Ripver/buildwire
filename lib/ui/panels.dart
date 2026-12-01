@@ -1170,6 +1170,20 @@ class _WirePropertiesState extends State<_WireProperties> {
         ),
         const SizedBox(height: 4),
         Text('Satuan mm².', style: uiText(12, tokens.textMuted)),
+        if (!wire.isJumper) ...[
+          const SizedBox(height: 16),
+          const SectionLabel('Panjang sebenarnya (m)'),
+          TextFormField(
+            key: ValueKey('wire-length-${wire.id}'),
+            initialValue: wire.lengthM == null ? '' : '${wire.lengthM}',
+            style: uiText(13, tokens.text),
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(hintText: 'Kosong: panjang di gambar', isDense: true),
+            onFieldSubmitted: (v) => app.setWireLength(wire, double.tryParse(v.replaceAll(',', '.'))),
+          ),
+          const SizedBox(height: 4),
+          Text('Untuk kabel panjang ke beban jauh. Dipakai menghitung jatuh tegangan dan arus hubung singkat.', style: uiText(12, tokens.textMuted, height: 1.35)),
+        ],
         const SizedBox(height: 16),
         const SectionLabel('Warna'),
         for (final (color, name) in kWireColors)

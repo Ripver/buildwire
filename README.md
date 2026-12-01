@@ -15,7 +15,7 @@ It was made for vocational students and the teachers who train them, so the inte
 ## What it does
 
 **Wiring canvas**
-- A library of 339 parts (MCB, MCCB, MPCB, RCCB, contactors, auxiliary blocks, timers, relays, push buttons, selectors, pilot lights, meters, motors, power supplies, DIN rails, enclosures) and 251 schematic symbols.
+- A library of 355 parts (MCB, MCCB, MPCB, RCCB, contactors, auxiliary blocks, timers, relays, push buttons, selectors, pilot lights, meters, motors, power supplies, resistors, capacitors, inductors, DIN rails, enclosures) and 250 schematic symbols.
 - Click a terminal and the wire follows the pointer. Left-click on empty canvas to fix a bend, right-click to drop the wire, click the second terminal to finish. Wires without bends are laid by the router: the shortest way around the parts, avoiding crossings and wires on top of each other.
 - Every wire carries a printed number marker at both ends. Wires on one potential share a number; wires from the supply take the phase name (L1, L2, L3, N, PE).
 - Automatic layout (Alat, Tata letak otomatis) puts the power circuit top to bottom on the left and the controls on the right, ordered so wires drop straight down.
@@ -26,10 +26,12 @@ It was made for vocational students and the teachers who train them, so the inte
 - Ready-made circuits to start from: a lamp through a contactor, a DOL starter, forward and reverse, automatic star-delta, PLC start-stop, PLC star-delta, 24 V DC control, a DC motor H-bridge, and a meter bench.
 
 **Simulation**
-- Voltage, current and power for every part, shown on the meters and in an inspector while the circuit runs.
-- Breakers trip at once on a short circuit and after a delay on overload. Overload relays heat up and trip, and their TEST, STOP and RESET buttons and current dial work.
-- Analog timers turn by dragging or scrolling their knob.
-- Three-phase motors run forward or reverse, in star or delta, and stall when a phase is missing.
+- The circuit is solved by nodal analysis: a node per terminal, wires as copper (from their drawn length, or a length in metres for a long run), closed contacts as contact resistance, supplies with an internal impedance. Voltage drop, the sharing of current between parallel paths and the fault current of a short circuit come out of it. DC, the mains and a drive's own output frequency are solved separately and added.
+- Three-phase motors are induction machines with an equivalent circuit per winding. They start with about five times their rated current, run up to near synchronous speed against a pump-like load, follow star or delta from their wiring, cannot start with a phase missing, and brake and reverse when two phases are swapped.
+- Resistors (with colour bands that follow their value), potentiometers with a working knob, electrolytic capacitors and inductors. Capacitors and inductors are stepped in time, so an RC circuit charges along its exponential.
+- Protection after the standards: MCBs to IEC 60898-1 with curve B, C or D; MCCBs to IEC 60947-2 with an adjustable Ir; motor breakers and overload relays class 10 to IEC 60947-4-1; RCDs that trip on earth leakage. Magnetic releases act on the computed current, so a B16 trips on a large motor's start, and the breaker nearest a short opens. The inspector draws each device's trip curve with its tolerance band.
+- Installation study (Alat, Analisis instalasi): voltage drop per load, P, Q and power factor per source, cables against their current-carrying capacity, Ib ≤ In ≤ Iz, the prospective short-circuit current at each breaker against its breaking capacity, whether a fault at the end of each circuit trips its breaker magnetically, and selectivity between breakers in series. The report lists its assumptions and copies as text.
+- Analog timers turn by dragging or scrolling their knob. Overload relays have working TEST, STOP and RESET buttons and current dials.
 - Analog and digital meters, pilot lights and buzzers follow the circuit as it changes.
 
 **PLCs**
@@ -77,10 +79,13 @@ From version 1.4.0, **Bantuan → Cek update** (or **Cek update** on the start p
 
 ## Limits
 
-Use it for training, not for designing real installations.
+Use it for training and early design, not as a substitute for a qualified engineer's calculation.
 
-- The solver finds the steady state with fixed load impedances. It does not calculate voltage drop, does not share current between parallel paths, and does not model waveforms or transients.
-- Trip times come from a simple thermal model, not from manufacturer curves. Device ratings are sample values.
+- The mains are a source of about 5 kA fault current (0.02 + j0.04 Ω). Replace that with your supplier's or transformer's data before trusting short-circuit figures. Short circuits are bolted faults without the voltage factor of IEC 60909.
+- Trip curves follow the standards' bands, not any maker's published curve; breaking capacities are the usual value for each class (6 kA for MCBs, 36 kA for MCCBs). Check the datasheet of the actual product.
+- Cable capacity uses IEC 60364-5-52 Table B.52.4 (method C, PVC, 30 °C) without grouping or temperature correction.
+- Motor parameters are typical of small industrial motors, not of a given motor. Waveforms are not simulated: AC is solved as phasors, and only capacitors, inductors and motor speed change with time.
+- The validation tests (`test/validation_test.dart`) check the solver and the study against hand calculations, worked in each test's comments.
 - Clock blocks and row comments are not read from or written to `.zm2` files yet. The rest of a Zelio ladder program is.
 - The interface is Indonesian only, and only the Windows build is maintained.
 
@@ -106,7 +111,10 @@ which writes `dist\buildwire-setup.exe`.
 
 | Path | Contents |
 |---|---|
-| `lib/sim/solver.dart` | The circuit solver: nets, sources, loads, breakers, motors |
+| `lib/sim/solver.dart` | The circuit solver: topology, the network it builds, states, breakers, motors |
+| `lib/sim/mna.dart` | Complex phasors and the sparse nodal-analysis solver, capacitors and inductors |
+| `lib/sim/protection.dart` | Trip curves after IEC 60898-1, 60947-2 and 60947-4-1; RCDs |
+| `lib/sim/analysis.dart` | The installation study: voltage drop, cables, short circuits, disconnection, selectivity |
 | `lib/sim/ladder.dart` | Ladder program model and scan: coils, timers, counters, clock blocks |
 | `lib/sim/zm2.dart` | Reading and writing Zelio Soft 2 `.zm2` files |
 | `lib/ui/` | Canvas, panels, BuildLadder, home screen, theme |

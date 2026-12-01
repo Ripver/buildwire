@@ -292,6 +292,18 @@ class Solver {
     return finish(_Nets.build(project, defs, states, scripts, rotors, reactive, dt), SimFault.unstable, null);
   }
 
+  /// The circuit in [states] as a solved network, for studies: [extra] may add elements first (a bolted fault).
+  /// Motors are taken as running at rated slip.
+  Network buildNetwork(Project project, Map<int, String> states, {void Function(Network net)? extra}) {
+    final nets = _Nets.build(project, defs, states);
+    final net = _NetworkBuilder(project, defs, states, const {}, nets, null, const {}, 1e-3).build();
+    extra?.call(net);
+    return net..solve();
+  }
+
+  /// The label (L1, N, DC+24 ...) on a terminal's net in [states].
+  String? labelAt(Project project, Map<int, String> states, TerminalRef ref) => _Nets.build(project, defs, states).labelOf(ref.deviceId, ref.terminal);
+
   LadderProgram programOf(PlacedDevice device) => LadderProgram.of(device.data);
 
   /// An auxiliary block clipped onto a contactor (or MPCB, MCB) is "closed" while its host's main contacts are, and

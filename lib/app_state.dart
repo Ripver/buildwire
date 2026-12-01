@@ -13,6 +13,7 @@ import 'model/custom_device.dart';
 import 'model/device_def.dart';
 import 'model/project.dart';
 import 'sim/ladder.dart';
+import 'sim/analysis.dart';
 import 'sim/plc.dart';
 import 'sim/protection.dart';
 import 'sim/scripted.dart';
@@ -1402,6 +1403,21 @@ class AppState extends ChangeNotifier {
     _snapshot();
     wire.gauge = gauge;
     _commit();
+  }
+
+  /// A cable's real length in metres, or null to use the length drawn.
+  void setWireLength(Wire wire, double? metres) {
+    final next = metres == null || metres <= 0 ? null : metres;
+    if (wire.lengthM == next) return;
+    _snapshot();
+    wire.lengthM = next;
+    _commit();
+  }
+
+  /// The installation study, on the running circuit or, when stopped, on its resting state with breakers closed.
+  InstallationReport analyze() {
+    final states = running ? simStates : _solver.solve(project, _solver.initialStates(project)).states;
+    return analyzeInstallation(_solver, project, states);
   }
 
   void setWireNumber(Wire wire, String number) {
