@@ -871,6 +871,62 @@ def resistor_devices(by_id):
     return out
 
 
+def protection(dev):
+    """What protects against what, after the standard each kind of device is built to (see lib/sim/protection.dart).
+
+    In and the curve are read from the product name where it gives them ("C16", "TMD125-1250"). Breaking capacities
+    are the common value for the class (6 kA for MCBs to IEC 60898-1, 36 kA for MCCBs) unless the name says more;
+    they are a stated assumption, to be checked against the maker's datasheet.
+    """
+    group = dev.get("group")
+    behavior = dev["behavior"]
+    name = dev.get("name", "")
+    if group == "MCB":
+        m = re.search(r"(?<![A-Za-z0-9])([BCD])(\d{1,3})(?![0-9])", name)
+        curve = m.group(1) if m else dev["ratings"].get("curve", "C")
+        if m:
+            dev["ratings"]["rated_current_a"] = float(m.group(2))
+        dev["ratings"]["curve"] = curve
+        behavior["protection"] = {"type": "mcb", "curve": curve, "icn_ka": 6}
+        _rated_control(behavior, dev["ratings"].get("rated_current_a", 16), 1, 125)
+    elif group == "MCCB":
+        m = re.search(r"TMD\s*(\d+)\s*-\s*(\d+)", name)
+        rated = float(m.group(1)) if m else dev["ratings"].get("rated_current_a", 100)
+        dev["ratings"]["rated_current_a"] = rated
+        dev["ratings"].pop("curve", None)
+        protection = {"type": "mccb", "icn_ka": 36}
+        if m:
+            protection["ii_a"] = float(m.group(2))
+        behavior["protection"] = protection
+        _rated_control(behavior, rated, 10, 1600)
+        controls = [c for c in behavior.get("controls", []) if c["key"] != "ir_ratio"]
+        controls.append({"key": "ir_ratio", "label": "Setelan Ir (x In)", "unit": "", "min": 0.7, "max": 1, "default": 1, "step": 0.05})
+        behavior["controls"] = controls
+    elif group == "MPCB":
+        dev["ratings"].pop("curve", None)
+        behavior["protection"] = {"type": "mpcb", "icn_ka": 50}
+    elif group == "Overload relay (TOR)":
+        behavior["protection"] = {"type": "overload"}
+    elif group == "RCCB":
+        m = re.search(r"(\d+)\s*ma", dev["id"])
+        dev["ratings"].pop("curve", None)
+        behavior["protection"] = {"type": "rcd", "ian_ma": float(m.group(1)) if m else 30}
+        behavior["controls"] = [{"key": "ian_ma", "label": "Arus bocor trip (IΔn)", "unit": "mA", "min": 10, "max": 300, "default": float(m.group(1)) if m else 30}]
+    elif group == "Relay proteksi fasa":
+        # A monitoring relay: it watches the phases, it does not trip on current.
+        behavior.pop("thermal", None)
+        return
+    else:
+        return
+    behavior.pop("thermal", None)
+
+
+def _rated_control(behavior, rated, low, high):
+    controls = [c for c in behavior.get("controls", []) if c["key"] != "rated_current_a"]
+    controls.insert(0, {"key": "rated_current_a", "label": "Arus nominal In", "unit": "A", "min": low, "max": high, "default": rated, "series": "rated"})
+    behavior["controls"] = controls
+
+
 def main():
     index = json.loads(INDEX.read_text(encoding="utf-8"))
     by_id = {dev["id"]: dev for dev in index}
@@ -907,6 +963,7 @@ def main():
         fix_busbar(dev)
         if dev["id"] in GROUP_OVERRIDES:
             dev["group"] = GROUP_OVERRIDES[dev["id"]]
+        protection(dev)
         kept.append(dev)
     for dev in removed:
         for path in DEVICES.glob(f'{dev["id"]}__*'):

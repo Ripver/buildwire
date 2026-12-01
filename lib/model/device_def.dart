@@ -37,7 +37,7 @@ class ContactDef {
 
 /// A value people can change on a placed device.
 class ControlDef {
-  const ControlDef(this.key, this.label, this.unit, this.min, this.max, this.fallback, this.live, {this.logScale = false, this.series});
+  const ControlDef(this.key, this.label, this.unit, this.min, this.max, this.fallback, this.live, {this.logScale = false, this.series, this.step});
 
   final String key;
   final String label;
@@ -52,8 +52,11 @@ class ControlDef {
   /// A slider over decades (1, 10, 100 ...) rather than a straight line: for values spanning a wide range.
   final bool logScale;
 
-  /// The preferred values it snaps to: 'E12' for resistors, 'power' for power ratings.
+  /// The preferred values it snaps to: 'E12' for resistors, 'power' for power ratings, 'rated' for breaker sizes.
   final String? series;
+
+  /// The step a straight slider moves in (1 when not given).
+  final double? step;
 
   factory ControlDef.fromJson(Map<String, dynamic> json) => ControlDef(
         json['key'] as String,
@@ -65,6 +68,7 @@ class ControlDef {
         json['live'] as bool? ?? false,
         logScale: json['scale'] == 'log',
         series: json['series'] as String?,
+        step: (json['step'] as num?)?.toDouble(),
       );
 }
 
@@ -252,6 +256,10 @@ class DeviceDef {
   double? get ratedPower => (ratings['power_w'] as num?)?.toDouble();
   double? get ratedCurrent => (ratings['rated_current_a'] as num?)?.toDouble();
   Map<String, dynamic>? get thermal => behavior['thermal'] as Map<String, dynamic>?;
+
+  /// What the device protects against and to which standard: type mcb, mccb, mpcb, overload or rcd, with its
+  /// curve, trip unit and breaking capacity (see lib/sim/protection.dart).
+  Map<String, dynamic>? get protection => behavior['protection'] as Map<String, dynamic>?;
 
   /// Where a spinning rotor is drawn, as fractions of the device: cx, cy, r (of width), and its style.
   Map<String, dynamic>? get rotor => behavior['rotor'] as Map<String, dynamic>?;

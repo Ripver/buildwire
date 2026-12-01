@@ -5,6 +5,7 @@ import '../model/project.dart';
 import 'ladder.dart';
 import 'mna.dart';
 import 'plc.dart';
+import 'protection.dart';
 import 'script_frame.dart';
 
 enum SimFault { none, shortCircuitTripped, shortCircuitUnprotected, unstable }
@@ -97,7 +98,20 @@ class SimResult {
     this.poleAmps = const {},
     this.probe,
     this.motorTorque = const {},
+    this.instantTrips = const {},
+    this.faultAmps = const {},
+    this.residualAmps = const {},
   });
+
+  /// The current leaking past each residual current device, in amperes.
+  final Map<int, double> residualAmps;
+
+  /// Protective devices that tripped at once in this solution, with the current that tripped them (amperes) and why:
+  /// 'magnetik' for an instantaneous overcurrent release, 'bocor' for a residual current device.
+  final Map<int, (double, String)> instantTrips;
+
+  /// For a short circuit: the fault current each protective device carried before it opened, in amperes.
+  final Map<int, double> faultAmps;
 
   /// Each induction motor's electromagnetic torque, per unit of its rated torque (negative turns it backwards).
   final Map<int, double> motorTorque;
@@ -186,12 +200,62 @@ class Solver {
     final seen = <String>{};
     var fault = SimFault.none;
     int? tripped;
+    final instant = <int, (double, String)>{};
+    final faultAmps = <int, double>{};
+    SimResult finish(_Nets nets, SimFault f, int? t) {
+      final result = _finish(project, states, nets, f, t, plc, scripts);
+      return SimResult(
+        states: result.states,
+        potentials: result.potentials,
+        fault: result.fault,
+        warnings: result.warnings,
+        readings: result.readings,
+        measures: result.measures,
+        plcTimers: result.plcTimers,
+        plcMemory: result.plcMemory,
+        wireAmps: result.wireAmps,
+        starMotors: result.starMotors,
+        channels: result.channels,
+        stress: result.stress,
+        trippedDeviceId: result.trippedDeviceId,
+        poleAmps: result.poleAmps,
+        probe: result.probe,
+        motorTorque: result.motorTorque,
+        instantTrips: instant,
+        faultAmps: faultAmps,
+        residualAmps: {
+          for (final device in project.devices)
+            if (residualTripOf(device, defs[device.defId]!) != null) device.id: nets.residualCurrent(device.id),
+        },
+      );
+    }
 
     for (var iteration = 0; iteration < _maxIterations; iteration++) {
       var nets = _Nets.build(project, defs, states, scripts, rotors);
+      // An overcurrent past a breaker's magnetic release, or current leaking past a residual current device, opens
+      // it at once. Each solution opens the most sensitive one first and looks again.
+      final trip = _instantTrip(project, states, nets);
+      if (trip != null) {
+        final (id, amps, why) = trip;
+        if (nets.hasShort) {
+          fault = SimFault.shortCircuitTripped;
+          for (final device in project.devices) {
+            if (tripCurveOf(device, defs[device.defId]!) != null) {
+              final a = nets.poleCurrent(device.id);
+              if (a > 0) faultAmps[device.id] = a;
+            }
+          }
+        }
+        states[id] = 'tripped';
+        instant[id] = (amps, why);
+        tripped ??= id;
+        continue;
+      }
       if (nets.hasShort) {
+        // A short that no magnetic release sees (a fault through a long thin cable): the first overcurrent device
+        // that clears it opens, as the thermal release would in time.
         final breaker = _findBreakerToTrip(project, states, scripts);
-        if (breaker == null) return _finish(project, states, nets, SimFault.shortCircuitUnprotected, null, plc, scripts);
+        if (breaker == null) return finish(nets, SimFault.shortCircuitUnprotected, null);
         states[breaker] = 'tripped';
         tripped ??= breaker;
         fault = SimFault.shortCircuitTripped;
@@ -208,14 +272,14 @@ class Solver {
           changed = true;
         }
       }
-      if (!changed) return _finish(project, states, nets, fault, tripped, plc, scripts);
+      if (!changed) return finish(nets, fault, tripped);
 
       final signature = (states.entries.map((e) => '${e.key}=${e.value}').toList()..sort()).join(',');
       if (!seen.add(signature)) {
-        return _finish(project, states, _Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null, plc, scripts);
+        return finish(_Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null);
       }
     }
-    return _finish(project, states, _Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null, plc, scripts);
+    return finish(_Nets.build(project, defs, states, scripts, rotors), SimFault.unstable, null);
   }
 
   LadderProgram programOf(PlacedDevice device) => LadderProgram.of(device.data);
@@ -292,11 +356,42 @@ class Solver {
     }
   }
 
+  /// A device's state in which its poles carry current: on, or normal (and held stop) for an overload relay.
+  static bool _closed(String? state) => state == 'on' || state == 'normal' || state == 'stop';
+
+  /// The protective device to open at once, with the current that opens it and why, or null. Of several, the one
+  /// with the lowest threshold goes first: usually the one nearest the fault.
+  (int, double, String)? _instantTrip(Project project, Map<int, String> states, _Nets nets) {
+    (int, double, String)? best;
+    var bestScore = double.infinity;
+    for (final device in project.devices) {
+      final def = defs[device.defId]!;
+      if (def.protection == null || !_closed(states[device.id])) continue;
+      final curve = tripCurveOf(device, def);
+      final limit = curve?.instantAmps;
+      if (limit != null) {
+        final amps = nets.poleCurrent(device.id);
+        if (amps >= limit && limit < bestScore) {
+          bestScore = limit;
+          best = (device.id, amps, 'magnetik');
+        }
+      }
+      final residual = residualTripOf(device, def);
+      if (residual != null) {
+        final leak = nets.residualCurrent(device.id);
+        // An RCD is slower than a magnetic release (tens of milliseconds), so any breaker that also sees the fault
+        // opens first.
+        if (leak >= residual.ian && best == null) best = (device.id, leak, 'bocor');
+      }
+    }
+    return best;
+  }
+
   /// Returns the first breaker that is on and whose opening clears the short. Upstream order follows placement.
   int? _findBreakerToTrip(Project project, Map<int, String> states, Map<int, ScriptFrame> scripts) {
     for (final device in project.devices) {
       final def = defs[device.defId]!;
-      if (!def.isProtective || states[device.id] != 'on') continue;
+      if (!def.isProtective || states[device.id] != 'on' || (def.protection != null && tripCurveOf(device, def) == null)) continue;
       final trial = Map<int, String>.of(states)..[device.id] = 'tripped';
       if (!_Nets.build(project, defs, trial, scripts).hasShort) return device.id;
     }
@@ -374,7 +469,13 @@ class Solver {
         if (motor.unconnected) warnings.add(SimWarning(device.id, WarningCode.motorUnconnected));
         if (motor.state != 'stopped' && !nets.isEarthed(device.id, 'PE')) warnings.add(SimWarning(device.id, WarningCode.motorNoEarth));
         final line = nets.voltage(device.id, 'U1', 'V1');
-        if (motor.singlePhasing) strain(device.id, const Stress(10, DamageCause.lockedRotor));
+        if (motor.singlePhasing) {
+          // A stalled motor heats with the square of its current: a typical motor stands about 20 s at five times its
+          // rated current, longer at less. Long enough for a correctly set overload relay to save it.
+          final rated = device.number('power_w', def.ratedPower ?? 2200) / (math.sqrt(3) * 400 * 0.85 * 0.85);
+          final ratio = (flow.loadAmps[device.id] ?? 0) / rated;
+          if (ratio > 1.2) strain(device.id, Stress((20 * math.pow(5 / ratio, 2)).clamp(5.0, 300.0).toDouble(), DamageCause.lockedRotor));
+        }
         if (motor.state != 'stopped') {
           strain(device.id, _overvoltage(line.volts.toDouble(), 400));
           strain(device.id, _frequency('rotor', line.hertz, line.volts.toDouble()));
@@ -694,6 +795,28 @@ class _Nets {
   final Map<int, String> _states;
   final Map<int, ScriptFrame> _scripts;
   Network? _network;
+
+  /// The largest current through any of a device's closed poles, in amperes.
+  double poleCurrent(int device) {
+    var best = 0.0;
+    for (final e in network.elements) {
+      if (!e.key.startsWith('p:$device:')) continue;
+      best = math.max(best, Network.rms(network.currentOf(e)));
+    }
+    return best;
+  }
+
+  /// What goes out through a device's poles and does not come back through them: the sum of the pole currents, each
+  /// taken from its supply side. Zero for a healthy circuit; a fault to earth beyond the device makes it large.
+  double residualCurrent(int device) {
+    final total = <double, Cx>{};
+    for (final e in network.elements) {
+      if (!e.key.startsWith('p:$device:')) continue;
+      network.currentOf(e).forEach((hz, i) => total[hz] = (total[hz] ?? Cx.zero) + i);
+    }
+    final value = Network.rms(total);
+    return value < 1e-4 ? 0 : value;
+  }
 
   /// The circuit as a network of impedances and sources, solved on first use. Searching for a breaker to trip only
   /// needs the topology, so it never pays for this.

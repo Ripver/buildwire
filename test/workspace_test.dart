@@ -964,10 +964,15 @@ void main() {
       app.advance(2);
       expect(app.stateOf(breaker), 'on');
       expect(app.heatOf(breaker), greaterThan(0));
-      for (var i = 0; i < 20; i++) {
+      // About 1.9 In: IEC 60898-1 allows anything from tens of seconds to a few minutes; the curve used gives about a
+      // minute, from cold.
+      var seconds = 2;
+      while (app.stateOf(breaker) == 'on' && seconds < 300) {
         app.advance(1);
+        seconds++;
       }
       expect(app.stateOf(breaker), 'tripped');
+      expect(seconds, inInclusiveRange(30, 120));
       expect(app.status, contains('beban lebih'));
       expect(app.stateOf(heater), 'off');
       app.stopSimulation();
@@ -991,7 +996,8 @@ void main() {
       final app = buildApp();
       app.applyTemplate(kTemplates.firstWhere((t) => t.id == 'dol'));
       app.project.wires.removeWhere((w) => w.a.terminal == '3' && app.tagOf(w.a.deviceId) == 'G1' || w.b.terminal == '3' && app.tagOf(w.b.deviceId) == 'QF1');
-      byTag(app, 'F1').data['rated_current_a'] = 6.0;
+      // Set to the motor's rated current (4.4 A), as it should be.
+      byTag(app, 'F1').data['rated_current_a'] = 4.5;
       app.startSimulation();
       app.clickDevice(byTag(app, 'QF1'));
       app.clickDevice(byTag(app, 'F2'));
@@ -999,11 +1005,13 @@ void main() {
       app.pressDevice(byTag(app, 'S1'), false);
       expect(app.stateOf(byTag(app, 'KM1')), 'closed');
       expect(app.stateOf(byTag(app, 'M1')), 'stopped');
-      for (var i = 0; i < 40 && app.stateOf(byTag(app, 'F1')) == 'normal'; i++) {
+      // Class 10: a few times the setting trips it in tens of seconds.
+      for (var i = 0; i < 120 && app.stateOf(byTag(app, 'F1')) == 'normal'; i++) {
         app.advance(1);
       }
       expect(app.stateOf(byTag(app, 'F1')), 'tripped');
       expect(app.stateOf(byTag(app, 'KM1')), 'open');
+      expect(app.stateOf(byTag(app, 'M1')), isNot('exploded'), reason: 'the relay saved the motor');
       app.stopSimulation();
       app.dispose();
     });

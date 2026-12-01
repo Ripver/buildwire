@@ -26,7 +26,7 @@ class _ScadaDialog extends StatelessWidget {
     final result = app.simResult;
     final monitored = app.project.devices.where((d) {
       final kind = app.defOf(d).kind;
-      return kind == 'motor3' || kind == 'load' || kind == 'source' || app.defOf(d).thermal != null || kind == 'plc';
+      return kind == 'motor3' || kind == 'load' || kind == 'source' || app.defOf(d).protection != null || kind == 'plc';
     }).toList();
     final plcs = app.project.devices.where((d) => app.defOf(d).kind == 'plc').toList();
     return AlertDialog(

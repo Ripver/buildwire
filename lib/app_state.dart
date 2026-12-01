@@ -14,6 +14,7 @@ import 'model/device_def.dart';
 import 'model/project.dart';
 import 'sim/ladder.dart';
 import 'sim/plc.dart';
+import 'sim/protection.dart';
 import 'sim/scripted.dart';
 import 'sim/solver.dart';
 import 'sim/wire_router.dart';
@@ -2301,25 +2302,22 @@ class AppState extends ChangeNotifier {
     PlacedDevice? tripped;
     for (final device in project.devices) {
       final def = defOf(device);
-      final thermal = def.thermal;
-      if (thermal == null) continue;
-      if (next[device.id] != 'on' && next[device.id] != 'normal') {
+      final curve = tripCurveOf(device, def);
+      if (curve == null) continue;
+      final state = next[device.id];
+      final closed = state == 'on' || state == 'normal' || state == 'stop';
+      // An open device cools as if no current flowed; a tripped one has to cool before it can be switched back on in
+      // reality, which the simulation does not enforce.
+      final amps = closed ? (result.measures[device.id]?.amps ?? 0) : 0.0;
+      final theta = curve.heat(_thermal[device.id] ?? 0, amps, seconds);
+      if (!closed && theta < 1e-3) {
         _thermal.remove(device.id);
         continue;
       }
-      final rated = device.number('rated_current_a', def.ratedCurrent ?? 16);
-      final ratio = (result.measures[device.id]?.amps ?? 0) / rated;
-      final instant = (thermal['instant_multiple'] as num?)?.toDouble() ?? 0;
-      var heat = _thermal[device.id] ?? 0;
-      if (ratio > 1.13) {
-        heat += seconds * (ratio * ratio - 1) / 20;
-      } else {
-        heat = (heat - seconds / 30).clamp(0.0, 1.0);
-      }
-      _thermal[device.id] = heat;
-      if (heat >= 1 || (instant > 0 && ratio >= instant)) {
-        next[device.id] = thermal['trip_state'] as String;
-        _thermal.remove(device.id);
+      _thermal[device.id] = theta;
+      if (closed && theta >= curve.thetaTrip) {
+        next[device.id] = 'tripped';
+        _thermal[device.id] = curve.thetaTrip;
         tripped ??= device;
       }
     }
@@ -2403,7 +2401,23 @@ class AppState extends ChangeNotifier {
   bool get wrecked => _explodedAt.isNotEmpty;
 
   /// How close a breaker or overload is to tripping, from 0 to 1.
-  double heatOf(PlacedDevice device) => _thermal[device.id] ?? 0;
+  /// An MCB's curve letter, B, C or D (IEC 60898-1).
+  void setDeviceCurve(PlacedDevice device, String letter) {
+    if (running) return;
+    _snapshot();
+    device.data['curve'] = letter;
+    _commit('${device.tag}: kurva $letter.');
+  }
+
+  /// The current leaking past a residual current device in the last solution, in amperes.
+  double residualOf(PlacedDevice device) => simResult?.residualAmps[device.id] ?? 0;
+
+  /// How far a protective device's thermal release is toward tripping, from 0 to 1.
+  double heatOf(PlacedDevice device) {
+    final curve = tripCurveOf(device, defOf(device));
+    if (curve == null) return 0;
+    return ((_thermal[device.id] ?? 0) / curve.thetaTrip).clamp(0.0, 1.0);
+  }
 
   void _sampleTrend() {
     final result = simResult;
@@ -2861,6 +2875,15 @@ class AppState extends ChangeNotifier {
         _setStatus('Korsleting tanpa proteksi. Hentikan simulasi, perbaiki sambungan, dan pasang pengaman di jalur fasa.', StatusKind.error);
       case SimFault.unstable:
         _setStatus('Rangkaian tidak stabil: perangkat terus berganti kondisi.', StatusKind.warning);
+      case SimFault.none when result.instantTrips.isNotEmpty:
+        final entry = result.instantTrips.entries.first;
+        final (amps, why) = entry.value;
+        final tag = tagOf(entry.key);
+        final text = why == 'bocor'
+            ? '$tag trip karena arus bocor ${(amps * 1000).toStringAsFixed(0)} mA. Cari sambungan fasa ke arde atau ke badan perangkat.'
+            : '$tag trip magnetik pada ${amps.toStringAsFixed(amps >= 100 ? 0 : 1)} A. Arus melebihi batas seketika pengamannya.';
+        _logEvent(text);
+        _setStatus(text, StatusKind.error);
       case SimFault.none:
         if (!project.devices.any((d) => defOf(d).kind == 'source')) {
           _setStatus('Belum ada sumber listrik. Hentikan simulasi, lalu tambahkan sumber.', StatusKind.warning);

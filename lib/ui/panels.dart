@@ -11,6 +11,7 @@ import '../sim/solver.dart';
 import 'canvas_view.dart';
 import 'device_art.dart';
 import 'device_maker.dart';
+import 'protection_view.dart';
 import 'hmi_editor.dart';
 import 'plc_editor.dart';
 import 'theme.dart';
@@ -90,6 +91,11 @@ double? parseSiValue(String text) {
 /// The nearest preferred value: the E12 series (1.0, 1.2, 1.5 ... 8.2 in every decade) or common power ratings.
 double snapToSeries(double v, String? series) {
   if (series == null || v <= 0) return v;
+  if (series == 'rated') {
+    // The usual breaker sizes (IEC 60059 / makers' ranges).
+    const sizes = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 10.0, 13.0, 16.0, 20.0, 25.0, 32.0, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0];
+    return sizes.reduce((a, b) => (a - v).abs() <= (b - v).abs() ? a : b);
+  }
   if (series == 'power') {
     const ratings = [0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
     return ratings.reduce((a, b) => (math.log(a) - math.log(v)).abs() <= (math.log(b) - math.log(v)).abs() ? a : b);
@@ -143,8 +149,15 @@ class ControlSlider extends StatelessWidget {
     final enabled = !app.running || control.live;
     final log = control.logScale && control.min > 0;
     double toSlider(double v) => log ? math.log(v) / math.ln10 : v;
-    double fromSlider(double x) => log ? snapToSeries(math.pow(10, x).toDouble(), control.series) : x.roundToDouble();
-    final shown = log ? '${siValue(value)}${control.unit}' : '${value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed(1)} ${control.unit}';
+    double fromSlider(double x) {
+      if (log) return snapToSeries(math.pow(10, x).toDouble(), control.series);
+      if (control.series != null) return snapToSeries(x, control.series);
+      final step = control.step ?? 1;
+      return double.parse(((x / step).roundToDouble() * step).toStringAsFixed(4));
+    }
+    final shown = log
+        ? '${siValue(value)}${control.unit}'
+        : '${value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed((control.step ?? 1) < 0.1 ? 2 : 1)} ${control.unit}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Column(
@@ -231,7 +244,7 @@ class LiveInspector extends StatelessWidget {
         info('Frekuensi', '${measure.hertz.toStringAsFixed(1)} Hz'),
         info('Daya', measure.watts.abs() < 1000 ? '${measure.watts.toStringAsFixed(measure.watts.abs() < 10 ? 2 : 1)} W' : '${(measure.watts / 1000).toStringAsFixed(3)} kW'),
         if (def.rotor != null) info('Putaran', '${(app.rotorSpeed(device) * 100).toStringAsFixed(0)} %'),
-        if (def.thermal != null) info('Panas trip', '${(heat * 100).toStringAsFixed(0)} %'),
+        if (def.protection != null && def.protection!['type'] != 'rcd') info('Panas trip', '${(heat * 100).toStringAsFixed(0)} %'),
         if (app.damageOf(device) > 0 && base != 'exploded') info('Kerusakan', '${(app.damageOf(device) * 100).toStringAsFixed(0)} % menuju meledak'),
         for (final warning in warnings)
           Padding(padding: const EdgeInsets.only(top: 4), child: Text(kWarningText[warning.code]!, style: uiText(13, tokens.warning, weight: 500, height: 1.35))),
@@ -247,6 +260,7 @@ class LiveInspector extends StatelessWidget {
               ),
             ),
         ],
+        if (def.protection != null) ProtectionPanel(app: app, device: device),
         if (live.isNotEmpty) ...[
           const SizedBox(height: 14),
           const SectionLabel('Kontrol langsung'),
@@ -1038,6 +1052,7 @@ class _DevicePropertiesState extends State<_DeviceProperties> {
           const SizedBox(height: 6),
           Text('Perubahan berlaku untuk semua ${def.name} di proyek ini.', style: uiText(12, tokens.textMuted, height: 1.35)),
         ],
+        if (def.protection != null) ProtectionPanel(app: app, device: widget.device),
         if (def.controls.isNotEmpty) ...[
           const SizedBox(height: 16),
           const SectionLabel('Pengaturan'),
